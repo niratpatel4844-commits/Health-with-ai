@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Health with AI</title>
+<meta name="claude:search" content="Health with AI: one screen with a 3D guide and an upload box. The visitor picks English, Hindi or Chinese, chooses a PDF and presses Start; the page sends it to an API and plays the answer aloud. Blue and white, neural network background.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+@font-face{font-family:Figtree;src:url(fonts/figtree-latin.woff2) format('woff2');font-weight:300 900;font-display:swap;unicode-range:U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD}
+@font-face{font-family:Figtree;src:url(fonts/figtree-latin-ext.woff2) format('woff2');font-weight:300 900;font-display:swap;unicode-range:U+0100-0130,U+0132-0151,U+0154-02BA,U+1E00-1EFF}
+@font-face{font-family:'Anek Devanagari';src:url(fonts/anek-devanagari-devanagari.woff2) format('woff2');font-weight:100 800;font-display:swap;unicode-range:U+0900-097F,U+1CD0-1CF9,U+200C-200D,U+20A8,U+20B9,U+25CC,U+A830-A839,U+A8E0-A8FF}
+:root{color-scheme:dark;--black:#1A1A19;--surface:#232421;--surface-2:#2c2e29;--lime:#C7F74E;--lime-hover:#d6fa73;--ink:#f4f5f0;--text:#b9bdb2;--border:#363830}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;background:var(--black);color:var(--text);font:19px/1.5 Figtree,'Anek Devanagari','PingFang SC','Microsoft YaHei','Noto Sans SC','Noto Sans CJK SC',system-ui,sans-serif}
+button{font:inherit;color:inherit}
+button{cursor:pointer;border:0}
+:focus-visible{outline:3px solid var(--lime);outline-offset:2px}
+.i{flex:none;display:block;fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round}
+h1,h2{margin:0;font-weight:800;line-height:1.12;color:var(--ink);text-wrap:balance}
+h2{font-size:clamp(30px,3.2vw,46px)}
+p{margin:0}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:52px;padding:12px 24px;border-radius:26px;font-size:17px;font-weight:700;line-height:1.25;background:var(--lime);color:var(--black)}
+.btn:hover{background:var(--lime-hover)}
+/* first screen */
+#top{background:radial-gradient(circle at 40% 44%,#2c3121 0,#1f211c 38%,#1A1A19 72%);overflow:clip;min-height:100vh;min-height:100dvh;display:flex}#top{flex-direction:column;position:relative}
+nav{position:relative;z-index:2;display:flex;align-items:center;gap:28px;padding:18px clamp(20px,4.5vw,88px)}
+#lang{margin-inline-start:auto;display:flex;align-items:center;gap:8px;min-height:48px;padding:10px 18px;border-radius:24px;background:var(--surface);color:var(--ink);border:1px solid var(--border);font-size:16px;font-weight:700}#lang:hover{background:var(--surface-2);border-color:var(--lime)}#lang .i{color:var(--lime)}
+#hero{flex:1;display:flex;justify-content:flex-end;min-height:640px;padding-inline:clamp(20px,6vw,120px)}
+#ai{position:absolute;inset:0;width:100%;height:100%}
+/* she stands in the whole first screen. --x: where; --top: the bar above */
+#stage{--x:.4;--top:76;position:absolute;inset:0}
+#chat{position:relative;z-index:1;width:min(420px,38vw);display:flex;flex-direction:column;justify-content:center;padding:4px 0 36px}
+#box{background:var(--surface);border:1px solid var(--border);border-radius:32px;padding:24px;display:grid;grid-template:minmax(0,auto) auto auto/minmax(0,1fr) auto;gap:16px 10px;max-height:100%;box-shadow:0 24px 48px #00000080}
+.over #box{outline:3px dashed var(--lime);outline-offset:-10px}
+#log{grid-column:1/-1;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#535d3b transparent;display:flex;flex-direction:column;gap:10px;font-size:18px;line-height:1.5;color:var(--ink)}
+.m{white-space:pre-wrap;overflow-wrap:anywhere}
+.btn.s{background:var(--surface-2);color:var(--ink);border:1px solid var(--border)}.btn.s:hover{background:#373a32;border-color:var(--lime)}
+#go{grid-column:1/-1;font-size:19px;min-height:58px;border-radius:29px}#go:not(.s){background:var(--lime);color:var(--black)}#go:not(.s):hover{background:var(--lime-hover)}
+#modes{grid-column:1/-1;display:grid;grid-template-columns:1fr;gap:8px}#modes [data-mode="page"]{display:none}#modes button{min-height:42px;padding:8px 12px;border-radius:18px;font-size:15px;font-weight:700;background:var(--surface-2);color:var(--ink);border:1px solid var(--border)}#modes button:hover{background:#373a32}#modes button[aria-pressed=true]{background:var(--lime);color:var(--black);border-color:var(--lime)}
+#prog{grid-column:1/-1;display:none;flex-direction:column;gap:6px;background:var(--surface-2);border:1px solid var(--border);border-radius:16px;padding:12px 14px}#prog.on{display:flex}#prow{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:14px;font-weight:700;color:var(--ink)}#ppct{font-variant-numeric:tabular-nums;color:var(--lime)}#pbar{height:8px;border-radius:999px;background:var(--black);overflow:hidden}#pfill{height:100%;width:var(--pct,1%);background:linear-gradient(90deg,#95c42e,var(--lime));border-radius:999px;transition:width .25s ease}#phint{font-size:13px;line-height:1.35;color:var(--text)}
+#zone{grid-column:1/-1;border:2px dashed #7fa133;border-radius:22px;background:#1e201b;padding:26px 16px;display:flex;flex-direction:column;align-items:center;gap:14px;text-align:center;font-size:18px;font-weight:600;line-height:1.3;color:var(--ink)}
+.over #zone{background:#282c20;border-color:var(--lime)}
+#dz{max-width:100%;overflow-wrap:anywhere}.ready #dz{font-weight:800}#zone small{font-size:15px;font-weight:700;color:var(--text)}.m.no{color:#ff6b78;font-weight:700}
+#note{grid-column:1/-1;font-size:14px;line-height:1.35}
+dialog{border:1px solid var(--border);border-radius:32px;background:var(--surface);color:var(--text);padding:36px;width:min(680px,calc(100vw - 32px));max-height:calc(100dvh - 32px)}
+dialog::backdrop{background:#0b0b0ad4}dialog h2{font-size:clamp(28px,3vw,38px);margin-bottom:22px}dialog p{margin:-10px 0 22px}#lang small{font-size:15px;font-weight:400}@media(max-width:760px){#lang small{display:none}}
+#opts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}#opts button{min-height:64px;border-radius:18px;font-size:21px;font-weight:700;background:var(--surface-2);color:var(--ink);border:1px solid var(--border)}#opts button:hover,#opts button[aria-pressed=true]{background:var(--lime);color:var(--black);border-color:var(--lime)}
+#face{position:absolute;inset:0;width:100%;height:100%;opacity:0}#stage img{position:absolute;bottom:0;left:calc(var(--x)*100%);width:auto;height:calc(100% - var(--top)*1px);transform:translateX(-50%)}.live #face{opacity:1}.live img{visibility:hidden}
+#stext{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)} /* for screen readers */
+/* while the speech is prepared, the Start button fills up from the left */
+.waiting #go,.waiting #go:not(.s):hover{background:linear-gradient(to right,var(--lime) var(--p,0%),#8db234 var(--p,0%));color:var(--black);font-variant-numeric:tabular-nums}.asking #go,.asking #go:not(.s):hover{background:repeating-linear-gradient(110deg,var(--lime) 0 28px,#b0de40 28px 56px) 0/300px 100%;color:var(--black);animation:ask 6s linear infinite}@keyframes ask{to{background-position:300px 0}}@media(prefers-reduced-motion:reduce){.asking #go{animation:none}}.speaking #go:not(.s){background:var(--surface-2);color:var(--lime);border:2px solid var(--lime)}.speaking #go:not(.s):hover{background:#373a32}
+#mute{font-size:15px;font-weight:700;line-height:1.35;color:#ffd166}#words{max-height:min(230px,22dvh);overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#535d3b transparent;white-space:pre-wrap;overflow-wrap:anywhere;font-size:18px;line-height:1.55}
+@media(max-width:900px),(max-aspect-ratio:1/1){#hero{display:block;min-height:0;padding:0 20px 32px}#stage{--x:.5;--top:0;position:relative;inset:auto;margin-inline:-20px;height:max(430px,calc(100dvh - 640px))}#chat{width:auto;max-width:560px;margin:auto;padding:0}.talk :is(#zone,#log,#note,#modes){display:none}.talk.speaking #prog{display:none}.talk #box{display:block}.talk #go{width:100%}.talk #stage{height:max(430px,calc(100dvh - 216px))}}
+@media(max-width:360px){#lang{padding-inline:14px}}
+@media(max-width:760px){body{font-size:18px}#top{background:radial-gradient(circle at 50% 240px,#2c3121 0,#1f211c 45%,#1A1A19 80%)}#log{max-height:60svh}#box{padding:20px}
+#opts{grid-template-columns:minmax(0,1fr)}dialog{padding:26px 20px}}
+
+</style>
+<script type="importmap">{"imports":{"three":"./lib/three.module.min.js"}}</script>
+</head><body>
+<header id="top">
+  <canvas id="ai" aria-hidden="true"></canvas>
+  <nav><button id="lang" type="button"><svg class="i" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" stroke-width="2"><path d="M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18ZM3 12h18M12 3c5 5 5 13 0 18M12 3c-5 5-5 13 0 18"/></svg><small></small><span></span></button></nav>
+  <div id="hero">
+    <div id="stage"><img src="images/hero3d.webp" width="1080" height="1200" alt="Your 3D health guide, a woman with long dark hair, a beige coat and black boots"><canvas id="face" aria-hidden="true"></canvas></div>
+    <main id="chat">
+      <div id="box">
+        <div id="log" aria-live="polite"></div>
+        <div id="zone"><svg aria-hidden="true" width="46" height="54" viewBox="0 0 58 68"><path d="M6 0h32l18 18v44a6 6 0 0 1-6 6H6a6 6 0 0 1-6-6V6a6 6 0 0 1 6-6Z" fill="#d9263a"/><path d="M38 0v12a6 6 0 0 0 6 6h12Z" fill="#f28b97"/><text x="28" y="49" text-anchor="middle" font-size="18" font-weight="800" fill="#fff" font-family="Figtree,sans-serif">PDF</text></svg><span id="dz" dir="auto"></span><button type="button" class="btn" id="choose"><svg class="i" aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" stroke-width="2"><path d="M12 16V5M7 10l5-5 5 5M5 19h14"/></svg><span></span></button><small data-t="po"></small></div>
+        <div id="modes" role="group"><button type="button" data-mode="page" data-t="m1" aria-pressed="false"></button><button type="button" data-mode="full" data-t="m2" aria-pressed="true"></button></div>
+        <div id="prog" aria-live="polite"><div id="prow"><span id="plabel"></span><span id="ppct">1%</span></div><div id="pbar"><div id="pfill"></div></div><small id="phint" data-t="wt"></small></div>
+        <button type="button" class="btn" id="go" aria-describedby="dz"><span></span></button>
+        <span id="stext" role="status"></span>
+        <p id="note"></p>
+        <input type="file" id="file" accept="application/pdf,.pdf" hidden>
+      </div>
+    </main>
+  </div>
+</header>
+<dialog id="pick" aria-labelledby="pickh"><h2 id="pickh" data-t="pk"></h2><p data-t="pn"></p><div id="opts"></div></dialog>
+<script src="strings.js"></script>
+<script src="api.js"></script>
+<script src="voice.js"></script>
+<script type="module">
+const $ = id => document.getElementById(id), L = window.LANGS, T = window.TEXT, KEY = 'health-with-ai-language';
+let lang = null, mode = 'full', picked = null, made = {}; // picked: the chosen PDF; made: answers keyed by lang:mode
+const store = { get() { try { return localStorage.getItem(KEY) } catch { return null } }, set(v) { try { localStorage.setItem(KEY, v) } catch {} } };
+const S = () => L[lang || 'en']; // the language for the explanation; the page's own words (T) stay English
+const last = () => L[store.get()] ? store.get() : 'en'; // highlighted in the popup
+
+// ---- Speech. Extracts PDF locally (PyMuPDF/Docling), streams Kimi sentences, and pre-synthesizes Microsoft audio in the background
+const lines = text => text.split(/((?<=[.!?।۔؟])\s+|(?<=[。！？])|\n+)/).filter((_, i) => i % 2 === 0); // sentences, for an answer that is text
+let job = null; // { lang, text, chunks: [{ text, speech, prep }], done, inFlight, completed, total, imagesCompleted, imagesTotal }
+const voice = {
+  st: 'idle', gen: 0, chunk: 0, at: -1, loud: false, speech: null, part: 0, call: null,
+  preparing: false, waitingForPage: false, muted: false,
+
+  async play(from = 0) {
+    const g = ++this.gen;
+    this.call?.abort(); this.speech?.stop();
+    this.call = new AbortController();
+    this.st = 'play'; this.loud = false; this.speech = null;
+    this.chunk = 0; this.at = from; this.part = 0;
+    this.preparing = false; this.waitingForPage = false; this.muted = false;
+    const mine = job;
+    mine.inFlight = 0;
+    if (!mine.done && mine.chunks.length) {
+      mine.chunks = []; mine.text = ''; mine.inFlight = 0; mine.completed = 0; mine.total = 0; mine.imagesCompleted = 0; mine.imagesTotal = 0;
+      mine.pct = 1; mine.stage = 'extract'; mine.extDone = 0; mine.extTotal = 1; mine.llmDone = 0; mine.llmTotal = 1; mine.llmSent = 0; mine.streamDone = false;
+      delete mine._pend;
+    }
+    if (!mine.done) { mine.pct = Math.max(mine.pct || 0, 1); mine.stage = mine.stage || 'extract'; }
+    show();
+
+    if (mine.done && mine.chunks.length) {
+      mine.pct = 100;
+      this.pumpPrefetch(mine, g);
+      this.playChunk(0, from, g);
+      return;
+    }
+
+    let started = false;
+    const startIfReady = () => {
+      if (started || g !== this.gen || !mine.chunks.length) return;
+      if (mine.total > 7 && !mine.streamDone) {
+        // For >7-page split PDFs, pre-buffer the opening 2 audio clips (~20-30s) so playback never pauses mid-speech
+        if (!mine.chunks[0]?.speech || (mine.chunks.length < 2 || !mine.chunks[1]?.speech)) return;
+      }
+      started = true;
+      this.playChunk(0, from, g);
+    };
+    mine._onAudioReady = startIfReady;
+
+    try {
+      const got = await askApiStream(picked, mine.lang, {
+        mode: mine.mode,
+        signal: this.call.signal,
+        onMeta: m => {
+          if (m?.pages) { mine.total = m.pages; mine.extTotal = m.pages; }
+          show();
+        },
+        onProgress: p => {
+          if (g !== this.gen || !p) return;
+          if (p.stage === 'extract') {
+            mine.stage = 'extract';
+            mine.extDone = Number(p.done ?? mine.extDone);
+            mine.extTotal = Number(p.total ?? mine.extTotal) || 1;
+          } else if (p.stage === 'llm') {
+            mine.stage = 'llm';
+            mine.llmDone = Number(p.done ?? mine.llmDone);
+            mine.llmTotal = Number(p.total ?? mine.llmTotal) || 1;
+            if (p.sentences != null) mine.llmSent = Number(p.sentences);
+          }
+          show();
+        },
+        onSentence: s => {
+          if (g !== this.gen) return;
+          mine.stage = 'llm';
+          mine.llmSent = (mine.llmSent || 0) + 1;
+          this.enqueue(mine, s, g);
+          startIfReady();
+          show();
+        }
+      });
+      if (g !== this.gen) return;
+      mine.streamDone = true;
+      this.flushPend(mine, g);
+      startIfReady();
+      show();
+
+      if (got.audio) {
+        const sp = await ApiAudio.prepare(got.audio);
+        if (g !== this.gen) return;
+        mine.chunks.push({ text: '', speech: sp, prep: null });
+        mine.done = true;
+        startIfReady();
+        return;
+      }
+
+      if (got.jobId && got.status === 'processing') {
+        mine.completed = got.completedPages || (mine.chunks.length ? 1 : 0);
+        mine.total = got.totalPages || 1;
+        this.pollLoop(mine, got.jobId, g);
+      } else {
+        mine.done = true;
+        if (this.st === 'play' && this.waitingForPage) {
+          this.waitingForPage = false;
+          if (mine.chunks.length) this.end();
+          else { this.stop(); bot(T.ae, true); }
+        }
+      }
+    } catch (e) {
+      if (e?.name === 'AbortError' || g !== this.gen) return;
+      console.warn('api', e?.message);
+      mine.done = true;
+      if (!started) {
+        this.stop(); bot(e?.message === 'no address' ? T.na : T.ae, true);
+      } else if (this.st === 'play' && this.waitingForPage) {
+        this.waitingForPage = false; this.end();
+      }
+    }
+  },
+
+  enqueue(mine, text, g) {
+    const clean = text.trim(); if (!clean) return;
+    const pending = mine._pend || (mine._pend = '');
+    const batch = pending + (pending ? ' ' : '') + clean;
+    const minLen = mine.chunks.length === 0 ? (mine.total > 7 ? 150 : 110) : (this.waitingForPage ? 1 : 260);
+    if (batch.length < minLen) { mine._pend = batch; return; } // group sentences into smooth ~14-18s blocks
+    delete mine._pend;
+    this.pushBatch(mine, batch, g);
+  },
+
+  // One TTS call per batch (instead of per sentence): fewer requests, and the
+  // neural voice reads 2-4 sentences with much better prosody than one at a time.
+  pushBatch(mine, batch, g) {
+    const idx = mine.chunks.length;
+    mine.chunks.push({ text: batch, speech: null, prep: null });
+    mine.text = mine.text ? mine.text + '\n\n' + batch : batch;
+    if (this.muted) { const w = $('words'); if (w) w.textContent = mine.text; }
+    this.pumpPrefetch(mine, g);
+    if (this.st === 'play' && this.waitingForPage && idx === this.chunk) {
+      this.waitingForPage = false;
+      this.playChunk(idx, 0, g);
+    }
+  },
+
+  flushPend(mine, g) {
+    if (!mine._pend) return;
+    const batch = mine._pend;
+    delete mine._pend;
+    this.pushBatch(mine, batch, g);
+  },
+
+  pumpPrefetch(mine, g) {
+    if (g !== this.gen) return;
+    while (mine.inFlight < 2) {
+      let nextIdx = -1;
+      for (let i = this.chunk; i < mine.chunks.length; i++) {
+        const c = mine.chunks[i];
+        if (c && !c.speech && !c.prep) { nextIdx = i; break; }
+      }
+      if (nextIdx === -1) break;
+      mine.inFlight++;
+      this.prepChunk(mine, nextIdx, g, nextIdx === this.chunk)
+        .catch(() => {})
+        .finally(() => {
+          mine.inFlight = Math.max(0, mine.inFlight - 1);
+          this.pumpPrefetch(mine, g);
+        });
+    }
+  },
+
+  prepChunk(mine, idx, g, track = false) {
+    const entry = mine.chunks[idx];
+    if (!entry) return Promise.resolve(null);
+    if (entry.speech) return Promise.resolve(entry.speech);
+    if (!entry.prep) {
+      const report = p => { if (g === this.gen && track && this.chunk === idx) { this.part = p; show(); } };
+      entry.prep = (async () => {
+        report(.25);
+        try {
+          const sp = await ApiAudio.fromTts(entry.text, mine.lang, this.call?.signal);
+          report(1);
+          entry.speech = sp;
+          mine._onAudioReady?.();
+          show();
+          return sp;
+        } catch (err) {
+          if (err?.name === 'AbortError' || this.call?.signal?.aborted) throw err;
+          console.warn('edge-tts fallback', err?.message);
+          entry.speech = await BrowserVoice.prepare(lines(entry.text), mine.lang, { onprogress: report });
+          mine._onAudioReady?.();
+          show();
+          return entry.speech;
+        }
+      })().catch(err => { entry.prep = null; throw err; });
+    }
+    return entry.prep;
+  },
+
+  async pollLoop(mine, jobId, g) {
+    const delay = ms => new Promise((resolve, reject) => {
+      if (this.call.signal.aborted) return reject(new DOMException('Aborted', 'AbortError'));
+      const onAbort = () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); };
+      const t = setTimeout(() => { this.call.signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+      this.call.signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    try {
+      while (!mine.done && g === this.gen) {
+        await delay(window.API.pollMs || 2500);
+        if (g !== this.gen) return;
+        const res = await pollApiJob(jobId, this.call.signal);
+        if (g !== this.gen) return;
+        if (res.completedPages) mine.completed = res.completedPages;
+        if (res.totalPages) mine.total = res.totalPages;
+        mine.done = res.status !== 'processing';
+        if (res.text) this.enqueue(mine, res.text, g);
+        this.flushPend(mine, g);
+        if (this.st === 'play' && this.waitingForPage && mine.done && this.chunk >= mine.chunks.length) {
+          this.waitingForPage = false;
+          if (mine.chunks.length) this.end();
+          else { this.stop(); bot(T.ae, true); }
+        } else show();
+      }
+    } catch (e) {
+      if (e?.name === 'AbortError' || g !== this.gen) return;
+      console.warn('poll', e?.message); mine.done = true;
+      if (this.st === 'play' && this.waitingForPage) { this.waitingForPage = false; if (mine.chunks.length) this.end(); else { this.stop(); bot(T.ae, true); } }
+    }
+  },
+
+  async playChunk(idx, from = 0, g = this.gen) {
+    const mine = job, entry = mine.chunks[idx];
+    if (!entry || g !== this.gen) return;
+    this.chunk = idx; this.at = from; this.loud = false; this.speech = null; this.waitingForPage = false;
+    if (!entry.speech) { this.preparing = true; this.part = 0; show(); }
+    try {
+      const sp = await this.prepChunk(mine, idx, g, true);
+      if (g !== this.gen) return;
+      this.preparing = false;
+      if (this.st !== 'play') return;
+      this.speech = sp;
+      this.pumpPrefetch(mine, g);
+      this.run(idx, from, g);
+    } catch (e) { console.warn('voice', e?.message); if (g === this.gen) this.none(); }
+  },
+
+  run(idx, from, g) {
+    const mine = job;
+    this.speech.play(from, {
+      online: i => { if (g === this.gen) { this.loud = true; this.at = i; show(); } },
+      onend: () => {
+        if (g !== this.gen) return;
+        const nextIdx = idx + 1;
+        if (nextIdx >= mine.chunks.length && !mine.done && mine._pend) this.flushPend(mine, g);
+        if (nextIdx < mine.chunks.length) this.playChunk(nextIdx, 0, g);
+        else if (!mine.done) { this.chunk = nextIdx; this.speech = null; this.loud = false; this.at = -1; this.waitingForPage = true; show(); }
+        else this.end();
+      },
+      onerror: () => { if (g !== this.gen) return; const e = mine.chunks[idx]; if (e) { e.speech = null; e.prep = null; } this.playChunk(idx, this.at, g); } // the device's voice is silent: get the own voice ready
+    });
+  },
+  none() { this.st = 'idle'; this.at = -1; this.loud = false; this.preparing = false; this.waitingForPage = false; this.muted = true; $('log').replaceChildren(note('mute', T.v), note('words', job.text)); $('words').lang = job.lang; $('words').tabIndex = 0; show(); }, // no voice at all: the words are shown instead
+  pause() { if (!this.loud) return this.stop(); this.speech?.pause(); this.st = 'pause'; this.loud = false; show(); },
+  resume() { const e = job.chunks[this.chunk]; if (!e || this.speech !== e.speech) { this.playChunk(this.chunk, Math.max(this.at, 0)); return; } this.st = 'play'; this.loud = this.speech.kind === 'own'; show(); this.speech.resume(); },
+  stop() { this.gen++; this.call?.abort(); this.speech?.stop(); this.st = 'idle'; this.chunk = 0; this.at = -1; this.loud = false; this.speech = null; this.preparing = false; this.waitingForPage = false; show(); },
+  end() { this.gen++; this.call?.abort(); this.speech?.stop(); this.st = 'end'; this.chunk = 0; this.at = -1; this.loud = false; this.speech = null; this.preparing = false; this.waitingForPage = false; show(); }
+};
+
+// ---- The 3D person. A picture of her stands in until she has loaded
+let spoken = '', face = null, faceP = null, inView = true, back = null, moving = '';
+const loadFace = () => faceP ||= import('./doctor3d.js').then(m => m.createDoctor($('face'))).then(f => { face = f; $('stage').classList.add('live'); move(); show(); }).catch(e => { console.warn('3D person', e?.message); faceP = null; });
+import('./background.js').then(m => { back = m.createBackground($('ai')); move(); }).catch(e => console.warn('background', e?.message));
+function move() { // she and the background rest while they are off screen
+  const busy = voice.st === 'play', now = [inView, busy, !!face, !!back].join(); if (now === moving) return; moving = now; back?.run(inView); face?.run(inView, !busy);
+}
+new IntersectionObserver(e => { inView = e.at(-1).isIntersecting; move(); }).observe($('stage'));
+addEventListener('load', () => (window.requestIdleCallback || setTimeout)(() => loadFace()));
+
+// ---- What the page shows while she speaks
+function calcProgress(m) {
+  if (!m) return 0;
+  const extRatio = m.extTotal > 0 ? Math.min(1, m.extDone / m.extTotal) : 0;
+  let raw = 1 + extRatio * 29;
+  if (m.stage === 'llm' || m.llmSent > 0 || m.chunks.length > 0 || m.streamDone) {
+    const chunkDone = m.llmTotal > 0 ? Math.min(1, m.llmDone / m.llmTotal) : 0;
+    const step = 1 / Math.max(1, m.llmTotal);
+    const llmFrac = m.streamDone ? 1 : Math.min(0.95, chunkDone + step * Math.min(0.9, m.llmSent * 0.08));
+    raw = Math.max(raw, 30 + llmFrac * 40);
+  }
+  if (m.chunks.length > 0 || m.done) {
+    const ready = m.chunks.filter(c => !!c.speech).length;
+    const total = Math.max(1, m.chunks.length);
+    const audioFrac = m.streamDone ? ready / total : Math.min(0.85, ready / (total + 1));
+    raw = Math.max(raw, 70 + audioFrac * 30);
+  }
+  if (m.done && m.chunks.length > 0 && m.chunks.every(c => !!c.speech)) raw = 100;
+  m.pct = Math.max(m.pct || 1, Math.min(100, Math.round(raw)));
+  return m.pct;
+}
+function show() {
+  const st = voice.st;
+  const wait = st === 'play' && !voice.speech, asking = wait && !voice.preparing, ready = Math.round(voice.part * 100), on = st === 'play' && !wait;
+  $('chat').classList.toggle('waiting', wait); $('chat').classList.toggle('asking', asking); $('chat').classList.toggle('speaking', on); $('top').classList.toggle('talk', st === 'play' || st === 'pause'); $('go').style.setProperty('--p', ready + '%');
+  const pct = job && st === 'play' ? calcProgress(job) : 0;
+  const showProg = st === 'play' && (wait || pct < 100);
+  $('prog').classList.toggle('on', showProg);
+  if (showProg) {
+    $('pfill').style.setProperty('--pct', pct + '%');
+    $('ppct').textContent = pct + '%';
+    $('plabel').textContent = pct < 30 ? T.p1 : (pct < 70 && !job?.streamDone ? T.p2 : T.p3);
+  }
+  let pageMsg = T.r + '…';
+  if (job?.total > 1 && job?.completed) pageMsg = `${T.pg} ${Math.min(job.completed + 1, job.total)}/${job.total}…`;
+  else if (job?.imagesTotal > 0) pageMsg = `${T.r} (${job.imagesCompleted || 0}/${job.imagesTotal})…`;
+  $('go').lastChild.textContent = wait ? (voice.preparing ? T.pv + '… ' + ready + '%' : pageMsg) : on ? T.pa : st === 'pause' ? T.cn : T.go;
+  const say = wait ? (voice.preparing ? T.pv : T.r) : { play: T.st[0], pause: T.st[1], end: T.st[2] }[st] || ''; if ($('stext').textContent !== say) $('stext').textContent = say;
+  face?.state(voice.loud && st === 'play', wait); move(); const now = voice.chunk + ':' + voice.at + ':' + voice.gen; if (voice.at >= 0 && voice.loud && now !== spoken) { spoken = now; const t = job?.chunks?.[voice.chunk]?.text || ''; face?.say(t ? lines(t)[voice.at] || '' : '', voice.speech.level); }
+}
+function speak() { // Start: from the beginning
+  job = made[lang + ':' + mode] ||= { lang, mode, text: '', chunks: [], done: false, inFlight: 0, completed: 0, total: 0, imagesCompleted: 0, imagesTotal: 0, pct: 1, stage: 'extract', extDone: 0, extTotal: 1, llmDone: 0, llmTotal: 1, llmSent: 0, streamDone: false }; bot(T.g);
+  loadFace(); if (innerWidth <= 900) $('top').scrollIntoView({ behavior: calm.matches ? 'auto' : 'smooth' }); voice.play();
+}
+
+// ---- The box: a short message, the PDF upload and Start
+const note = (id, text) => { const d = document.createElement('div'); d.id = id; d.textContent = text; return d; };
+function bot(text, bad = false) { const d = document.createElement('div'); d.className = bad ? 'm no' : 'm'; d.textContent = text; $('log').replaceChildren(d); }
+function buttons() { $('dz').textContent = picked ? picked.name : T.dz; $('chat').classList.toggle('ready', !!picked); $('choose').classList.toggle('s', !!picked); $('choose').lastChild.textContent = T.cf; show(); }
+
+// ---- Choosing the report
+// A real PDF starts with %PDF, whatever the file is called; photos, Word files and renamed files do not
+const isPdf = async f => { try { return (await f.slice(0, 1024).text()).includes('%PDF-'); } catch { return false; } };
+let checking = null; // the file check under way; Start waits for it
+async function pick(file) { // choosing a file only shows its name; Start does the rest
+  if (!file) return; const ok = await (checking = isPdf(file)); checking = null;
+  voice.stop(); job = null; made = {}; picked = ok ? file : null;
+  bot(ok ? T.g : T.np, !ok); buttons(); toChat(); if (ok) { $('go').focus({ preventScroll: true }); loadFace(); }
+}
+
+// ---- Language
+function apply() {
+  const s = T;
+  document.querySelectorAll('[data-t]').forEach(e => { e.textContent = s[e.dataset.t]; }); $('modes').setAttribute('aria-label', s.ml); $('lang').querySelector('small').textContent = s.ein; $('lang').lastChild.textContent = S().name; $('lang').lastChild.lang = lang || 'en'; $('lang').setAttribute('aria-label', s.c + ': ' + S().name); $('note').textContent = s.n;
+  $('opts').replaceChildren(...Object.entries(L).map(([k, v]) => { const b = document.createElement('button'); b.type = 'button'; b.lang = k; b.textContent = v.name; b.setAttribute('aria-pressed', k === (lang || last())); b.onclick = () => choose(k); return b; }));
+  buttons();
+}
+function setMode(next) {
+  if (next === mode) return;
+  voice.stop(); job = null; mode = next;
+  $('modes').querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.mode === mode));
+  bot(T.g);
+}
+$('modes').querySelectorAll('button').forEach(b => { b.onclick = () => setMode(b.dataset.mode); });
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const toChat = () => $(innerWidth > 1100 ? 'top' : 'chat').scrollIntoView({ behavior: calm.matches ? 'auto' : 'smooth' });
+$('choose').onclick = () => $('file').click();
+function choose(k) { if (k !== lang) { job = null; made = {}; picked = null; $('file').value = ''; voice.muted = false; voice.stop(); bot(T.g); } lang = k; store.set(k); $('pick').close(); apply(); }
+const askLang = () => { $('pick').showModal(); $('opts').querySelector('[aria-pressed=true]').focus(); };
+$('lang').onclick = askLang;
+$('pick').addEventListener('cancel', e => { if (!lang) e.preventDefault(); });
+$('pick').addEventListener('close', () => { if (!lang) askLang(); }); // a second Escape can close it without a choice
+
+// ---- Controls
+$('go').onclick = async () => { // one button: Start, Pause, Continue. Without a PDF, it asks for one
+  ApiAudio.wake(); BrowserVoice.wake(); if (checking) await checking; if (!picked) return $('file').click();
+  if (voice.st === 'play') voice.pause(); else if (voice.st === 'pause') voice.resume(); else speak();
+};
+$('file').onchange = () => { pick($('file').files[0]); $('file').value = ''; };
+addEventListener('dragover', e => { e.preventDefault(); $('chat').classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) $('chat').classList.remove('over'); });
+addEventListener('drop', e => { e.preventDefault(); $('chat').classList.remove('over'); if (lang) pick(e.dataTransfer.files[0]); });
+// ---- Start: every visit begins with the language popup
+apply(); bot(T.g); askLang();
+</script>
+</body></html>
