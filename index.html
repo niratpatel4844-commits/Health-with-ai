@@ -106,7 +106,7 @@ const voice = {
     if (!mine.done && mine.chunks.length) {
       mine.chunks = []; mine.text = ''; mine.inFlight = 0; mine.completed = 0; mine.total = 0; mine.imagesCompleted = 0; mine.imagesTotal = 0;
       mine.pct = 1; mine.stage = 'extract'; mine.extDone = 0; mine.extTotal = 1; mine.llmDone = 0; mine.llmTotal = 1; mine.llmSent = 0; mine.streamDone = false;
-      delete mine._pend;
+      delete mine._pend; delete mine.wsMode;
     }
     if (!mine.done) { mine.pct = Math.max(mine.pct || 0, 1); mine.stage = mine.stage || 'extract'; }
     show();
@@ -121,14 +121,32 @@ const voice = {
     let started = false;
     const startIfReady = () => {
       if (started || g !== this.gen || !mine.chunks.length) return;
-      if (mine.total > 7 && !mine.streamDone) {
-        // For >7-page split PDFs, pre-buffer the opening 2 audio clips (~20-30s) so playback never pauses mid-speech
+      if (mine.wsMode) {
+        if (!mine.chunks[0]?.speech) return;
+      } else if (mine.total > 3 && !mine.streamDone) {
+        // For >3-page split PDFs over HTTP fallback, pre-buffer opening 2 audio clips so playback never pauses mid-speech
         if (!mine.chunks[0]?.speech || (mine.chunks.length < 2 || !mine.chunks[1]?.speech)) return;
       }
       started = true;
       this.playChunk(0, from, g);
     };
     mine._onAudioReady = startIfReady;
+
+    const ensureWsChunk = (seq, text = '') => {
+      let entry = mine.chunks[seq];
+      if (!entry) {
+        let resolvePrep, rejectPrep;
+        const prep = new Promise((res, rej) => { resolvePrep = res; rejectPrep = rej; });
+        entry = { text: '', speech: null, prep, resolvePrep, rejectPrep };
+        mine.chunks[seq] = entry;
+      }
+      if (text) {
+        entry.text = text;
+        mine.text = mine.chunks.map(c => c?.text || '').filter(Boolean).join('\n\n');
+        if (this.muted) { const w = $('words'); if (w) w.textContent = mine.text; }
+      }
+      return entry;
+    };
 
     try {
       const got = await askApiStream(picked, mine.lang, {
@@ -152,13 +170,55 @@ const voice = {
           }
           show();
         },
-        onSentence: s => {
+        onSentence: (s, seq) => {
           if (g !== this.gen) return;
           mine.stage = 'llm';
           mine.llmSent = (mine.llmSent || 0) + 1;
-          this.enqueue(mine, s, g);
-          startIfReady();
+          if (seq != null) {
+            mine.wsMode = true;
+            ensureWsChunk(seq, s);
+            if (this.st === 'play' && this.waitingForPage && seq === this.chunk) {
+              this.waitingForPage = false;
+              this.playChunk(seq, 0, g);
+            }
+          } else {
+            this.enqueue(mine, s, g);
+            startIfReady();
+          }
           show();
+        },
+        onAudio: (buf, seq) => {
+          if (g !== this.gen) return;
+          mine.wsMode = true;
+          const entry = ensureWsChunk(seq);
+          ApiAudio.prepare(buf).then(sp => {
+            if (g !== this.gen) return;
+            entry.speech = sp;
+            entry.resolvePrep?.(sp);
+            startIfReady();
+            show();
+          }).catch(() => {
+            if (g !== this.gen || !entry.text) return;
+            BrowserVoice.prepare(lines(entry.text), mine.lang).then(sp => {
+              if (g !== this.gen) return;
+              entry.speech = sp;
+              entry.resolvePrep?.(sp);
+              startIfReady();
+              show();
+            }).catch(err => entry.rejectPrep?.(err));
+          });
+        },
+        onTtsFallback: (seq, text, fallbackLang) => {
+          if (g !== this.gen) return;
+          mine.wsMode = true;
+          const entry = ensureWsChunk(seq, text);
+          BrowserVoice.prepare(lines(entry.text || text), fallbackLang || mine.lang).then(sp => {
+            if (g !== this.gen) return;
+            entry.speech = sp;
+            entry.resolvePrep?.(sp);
+            startIfReady();
+            show();
+          }).catch(err => entry.rejectPrep?.(err));
         }
       });
       if (g !== this.gen) return;
@@ -204,7 +264,7 @@ const voice = {
     const clean = text.trim(); if (!clean) return;
     const pending = mine._pend || (mine._pend = '');
     const batch = pending + (pending ? ' ' : '') + clean;
-    const minLen = mine.chunks.length === 0 ? (mine.total > 7 ? 150 : 110) : (this.waitingForPage ? 1 : 260);
+    const minLen = mine.chunks.length === 0 ? (mine.total > 3 ? 130 : 100) : (this.waitingForPage ? 40 : 240);
     if (batch.length < minLen) { mine._pend = batch; return; } // group sentences into smooth ~14-18s blocks
     delete mine._pend;
     this.pushBatch(mine, batch, g);
@@ -232,8 +292,8 @@ const voice = {
   },
 
   pumpPrefetch(mine, g) {
-    if (g !== this.gen) return;
-    while (mine.inFlight < 2) {
+    if (g !== this.gen || mine.wsMode) return;
+    while (mine.inFlight < 3) {
       let nextIdx = -1;
       for (let i = this.chunk; i < mine.chunks.length; i++) {
         const c = mine.chunks[i];
@@ -254,6 +314,7 @@ const voice = {
     const entry = mine.chunks[idx];
     if (!entry) return Promise.resolve(null);
     if (entry.speech) return Promise.resolve(entry.speech);
+    if (mine.wsMode && entry.prep) return entry.prep;
     if (!entry.prep) {
       const report = p => { if (g === this.gen && track && this.chunk === idx) { this.part = p; show(); } };
       entry.prep = (async () => {
@@ -322,6 +383,7 @@ const voice = {
       if (this.st !== 'play') return;
       this.speech = sp;
       this.pumpPrefetch(mine, g);
+      if (idx + 1 >= mine.chunks.length && !mine.done && mine._pend && mine._pend.length >= 60) this.flushPend(mine, g);
       this.run(idx, from, g);
     } catch (e) { console.warn('voice', e?.message); if (g === this.gen) this.none(); }
   },

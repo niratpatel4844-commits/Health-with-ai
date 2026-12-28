@@ -2,7 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
@@ -771,22 +771,22 @@ function parseUpstreamPayload(rawText, contentType) {
 }
 
 async function fetchWithClientAbort(req, res, url, options, fetchImpl, externalSignal) {
-  if (res.closed || externalSignal?.aborted) {
+  if (res?.closed || externalSignal?.aborted) {
     throw new DOMException('Aborted', 'AbortError');
   }
   const clientAbort = new AbortController();
   const onClose = () => {
-    if (!res.writableEnded) clientAbort.abort();
+    if (res && !res.writableEnded) clientAbort.abort();
   };
   const onExternalAbort = () => clientAbort.abort();
-  res.on('close', onClose);
+  res?.on?.('close', onClose);
   externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => clientAbort.abort(new Error(TIMEOUT_REASON)), UPSTREAM_TIMEOUT_MS);
   try {
     return await fetchImpl(url, { ...options, signal: clientAbort.signal });
   } finally {
     clearTimeout(timer);
-    res.off('close', onClose);
+    res?.off?.('close', onClose);
     externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
@@ -871,7 +871,7 @@ function splitIntoKimiChunks(text) {
 
 async function streamOnePageWithKimi(pageInfo, language, flags, req, res, config) {
   const langKey = DOCTOR_STREAM_PROMPTS[language] ? language : 'en';
-  const emitEvent = flags.emit || ((evt) => writeNdjson(res, evt));
+  const emitEvent = flags.emit || ((evt) => res && writeNdjson(res, evt));
   const logTag = flags.logTag || (flags.isFull ? 'Full PDF' : `Page ${pageInfo.page}/${pageInfo.total}`);
   const tStart = Date.now();
   logInfo(logTag, `Streaming to Kimi (${config.kimiModel})...`);
@@ -974,17 +974,35 @@ async function streamOnePageWithKimi(pageInfo, language, flags, req, res, config
   return emitted;
 }
 
+const FIRST_BATCH_PAGES = 3;
+
+/**
+ * Split readable pages into a fast opening 3-page batch followed by 2–4 page background batches.
+ */
+function planPdfBatches(readableCount) {
+  const total = Math.max(0, Math.floor(Number(readableCount) || 0));
+  if (total <= FIRST_BATCH_PAGES) return total ? [total] : [];
+  const plan = [FIRST_BATCH_PAGES];
+  let rem = total - FIRST_BATCH_PAGES;
+  while (rem > 4) {
+    plan.push(3);
+    rem -= 3;
+  }
+  if (rem > 0) plan.push(rem);
+  return plan;
+}
+
 // Runs one Kimi call, or — when the text is longer than KIMI_CHUNK_CHARS — a run of
 // consecutive calls, each part carrying "continue from the middle of the same
 // explanation" guidance so long reports are never cut off and never sound like a restart.
 async function streamKimiForText(text, basePageInfo, language, opts, req, res, config) {
   const { isLast, isFull, isFirst, emit, segBase = 0, totalSegsOverride = 0, logTagPrefix, signal } = opts;
-  const emitEvent = emit || ((evt) => writeNdjson(res, evt));
+  const emitEvent = emit || ((evt) => res && writeNdjson(res, evt));
   const chunks = splitIntoKimiChunks(text);
-  const totalSegs = totalSegsOverride || chunks.length;
+  const totalSegs = Math.max(totalSegsOverride || 0, segBase + chunks.length);
   let total = 0;
   for (let i = 0; i < chunks.length; i++) {
-    if (signal?.aborted || res.writableEnded || res.closed) break;
+    if (signal?.aborted || res?.writableEnded || res?.closed) break;
     const seg = segBase + i + 1;
     emitEvent({ type: 'progress', stage: 'llm', done: seg - 1, total: totalSegs, sentences: total });
     const flags = {
@@ -1009,9 +1027,254 @@ async function streamKimiForText(text, basePageInfo, language, opts, req, res, c
       config,
     );
     emitEvent({ type: 'progress', stage: 'llm', done: seg, total: totalSegs, sentences: total });
-    if (res.writableEnded || res.closed) break;
+    if (signal?.aborted || res?.writableEnded || res?.closed) break;
   }
   return total;
+}
+
+/**
+ * Extract PDF pages and stream Kimi sentences in full (first-3 + background) or page-by-page mode.
+ */
+async function runPdfAnalysisPipeline({ pdfBytes, fileName, language, flowMode, signal, emit, req, res, config }) {
+  const reqStart = Date.now();
+  const kb = Math.max(1, Math.round(pdfBytes.length / 1024));
+  logInfo('Upload', `Received "${fileName || 'report.pdf'}" (${kb} KB, lang: ${language}, flow: ${flowMode}, extractor: ${config.pdfExtractor})`);
+
+  if (flowMode === 'full') {
+    let totalPages = 1;
+    let readablePages = 1;
+    let splitEnabled = false;
+    let batchSizes = [1];
+    const allPages = [];
+    const scheduledBatches = [];
+    let activeEmitIdx = 0;
+    let bgChain = Promise.resolve();
+    let nextBatchStart = 0;
+
+    const advanceEmitter = () => {
+      while (activeEmitIdx < scheduledBatches.length && scheduledBatches[activeEmitIdx].done) {
+        activeEmitIdx++;
+        const next = scheduledBatches[activeEmitIdx];
+        if (next && !signal.aborted) {
+          while (next.events.length > 0) emit(next.events.shift());
+        }
+      }
+    };
+
+    const scheduleBatch = (startIdx, endIdx, startPage, isLastBatch) => {
+      if (endIdx <= startIdx || signal.aborted) return;
+      const bIdx = scheduledBatches.length;
+      const entry = { events: [], done: false, promise: null };
+      scheduledBatches.push(entry);
+
+      const combined = dedupeRepeatedBoilerplate(allPages.slice(0, endIdx).map((p) => p.text));
+      const batchText = combined.slice(startIdx, endIdx).join('\n\n');
+      const pageCount = endIdx - startIdx;
+
+      const runBatch = () => {
+        if (signal.aborted) {
+          entry.done = true;
+          advanceEmitter();
+          return Promise.resolve(0);
+        }
+        const segTotal = Math.max(scheduledBatches.length, batchSizes.length);
+        logInfo(
+          bIdx === 0 ? (splitEnabled ? 'Part 1' : 'Full PDF') : `Background ${bIdx + 1}/${segTotal}`,
+          `${bIdx === 0 && splitEnabled ? 'First ' : ''}${pageCount} page(s) ready -> streaming to Kimi`,
+        );
+        return streamKimiForText(
+          batchText,
+          { page: startPage, total: totalPages },
+          language,
+          {
+            isFirst: bIdx === 0,
+            isLast: isLastBatch,
+            isFull: !splitEnabled,
+            segBase: bIdx,
+            totalSegsOverride: splitEnabled ? segTotal : 0,
+            logTagPrefix: splitEnabled ? `Batch ${bIdx + 1}/${segTotal}` : 'Full PDF',
+            signal,
+            emit: (evt) => {
+              if (bIdx === activeEmitIdx) emit(evt);
+              else entry.events.push(evt);
+            },
+          },
+          req,
+          res,
+          config,
+        ).finally(() => {
+          entry.done = true;
+          advanceEmitter();
+        });
+      };
+
+      if (bIdx === 0) {
+        entry.promise = runBatch();
+        entry.promise.catch(() => {});
+      } else {
+        bgChain = bgChain.then(runBatch, runBatch);
+        entry.promise = bgChain;
+        entry.promise.catch(() => {});
+      }
+    };
+
+    for await (const evt of config.extractPdfStreamImpl({
+      pdfBytes,
+      mode: config.pdfExtractor,
+      signal,
+    })) {
+      if (evt.type === 'info') {
+        totalPages = Number(evt.pages || 1);
+        readablePages = Number(evt.readable_pages || totalPages);
+        splitEnabled = readablePages > FIRST_BATCH_PAGES;
+        batchSizes = planPdfBatches(readablePages);
+        logInfo(
+          'PDF',
+          `Detected ${totalPages} page(s) (digital: ${evt.digital_pages ?? totalPages}, scanned: ${evt.scanned_pages ?? 0})${splitEnabled ? ` -> first ${FIRST_BATCH_PAGES} page(s) immediate + ${batchSizes.slice(1).join('+')} background` : ''}`,
+        );
+        emit({
+          type: 'meta',
+          mode: 'full',
+          pages: totalPages,
+          batches: batchSizes.length,
+          digital: evt.digital_pages ?? totalPages,
+          scanned: evt.scanned_pages ?? 0,
+        });
+      } else if (evt.type === 'page' && evt.text) {
+        logInfo(
+          `Page ${evt.page}/${evt.total}`,
+          `Extracted via ${evt.extractor} in ${evt.ms}ms (${evt.text.length} chars)`,
+        );
+        emit({ type: 'progress', stage: 'extract', done: evt.page, total: evt.total });
+        allPages.push({ page: evt.page, text: evt.text });
+
+        const bIdx = scheduledBatches.length;
+        const targetSize = batchSizes[bIdx] ?? FIRST_BATCH_PAGES;
+        const haveEnough = allPages.length - nextBatchStart >= targetSize;
+        if (haveEnough && bIdx < batchSizes.length - 1) {
+          const endIdx = nextBatchStart + targetSize;
+          scheduleBatch(nextBatchStart, endIdx, allPages[nextBatchStart].page, false);
+          nextBatchStart = endIdx;
+        }
+      }
+    }
+
+    if (!allPages.length) throw new Error('No readable text found in PDF');
+
+    if (allPages.length > nextBatchStart) {
+      if (nextBatchStart === 0) splitEnabled = false;
+      scheduleBatch(nextBatchStart, allPages.length, allPages[nextBatchStart].page, true);
+      nextBatchStart = allPages.length;
+    }
+
+    let totalSentences = 0;
+    for (const batch of scheduledBatches) {
+      totalSentences += await batch.promise;
+    }
+    advanceEmitter();
+    if (signal.aborted) return 0;
+    if (totalSentences === 0) throw new Error('Could not generate an explanation for this PDF');
+    logInfo('Done', `Full PDF completed (${totalPages} page(s), ${totalSentences} sentence(s) in ${Date.now() - reqStart}ms)`);
+    return totalSentences;
+  }
+
+  // Producer: extracts Page 1 first, then continues extracting Pages 2..N in the background.
+  const pageQueue = [];
+  let readableTotal = 0;
+  let extractDone = false;
+  let extractError = null;
+  let wakeConsumer = null;
+  const wake = () => {
+    if (wakeConsumer) {
+      const fn = wakeConsumer;
+      wakeConsumer = null;
+      fn();
+    }
+  };
+
+  const producer = (async () => {
+    try {
+      for await (const evt of config.extractPdfStreamImpl({
+        pdfBytes,
+        mode: config.pdfExtractor,
+        signal,
+      })) {
+        if (evt.type === 'info') {
+          readableTotal = Number(evt.readable_pages ?? evt.pages ?? 1);
+          logInfo(
+            'PDF',
+            `Detected ${evt.pages} page(s) (digital: ${evt.digital_pages ?? evt.pages}, scanned: ${evt.scanned_pages ?? 0})`,
+          );
+          emit({
+            type: 'meta',
+            mode: 'page',
+            pages: evt.pages,
+            digital: evt.digital_pages ?? evt.pages,
+            scanned: evt.scanned_pages ?? 0,
+          });
+        } else if (evt.type === 'page' && evt.text) {
+          logInfo(
+            `Page ${evt.page}/${evt.total}`,
+            `Extracted via ${evt.extractor} in ${evt.ms}ms (${evt.text.length} chars)`,
+          );
+          emit({ type: 'progress', stage: 'extract', done: evt.page, total: evt.total });
+          pageQueue.push(evt);
+          wake();
+        }
+      }
+    } catch (err) {
+      extractError = err;
+    } finally {
+      extractDone = true;
+      wake();
+    }
+  })();
+
+  let totalSentences = 0;
+  let pagesProcessed = 0;
+
+  try {
+    while (!signal.aborted) {
+      if (pageQueue.length > 0) {
+        const pageInfo = pageQueue.shift();
+        pagesProcessed++;
+        const isFirst = pagesProcessed === 1;
+        const isLast =
+          pagesProcessed >= readableTotal ||
+          (extractDone && pageQueue.length === 0) ||
+          pageInfo.page >= pageInfo.total;
+
+        totalSentences += await streamKimiForText(
+          pageInfo.text,
+          { page: pageInfo.page, total: pageInfo.total },
+          language,
+          { isFirst, isLast, isFull: false, signal, emit },
+          req,
+          res,
+          config,
+        );
+        continue;
+      }
+
+      if (extractDone) {
+        if (extractError) throw extractError;
+        break;
+      }
+
+      await new Promise((resolve) => {
+        wakeConsumer = resolve;
+      });
+    }
+
+    await producer;
+    if (signal.aborted) return 0;
+    if (totalSentences === 0) throw new Error('Could not generate an explanation for this PDF');
+    logInfo('Done', `Completed ${pagesProcessed} page(s), ${totalSentences} sentence(s) in ${Date.now() - reqStart}ms`);
+    return totalSentences;
+  } catch (err) {
+    await producer.catch(() => {});
+    throw err;
+  }
 }
 
 async function handleAnalyze(req, res, config) {
@@ -1065,10 +1328,6 @@ async function handleAnalyze(req, res, config) {
     return;
   }
 
-  const reqStart = Date.now();
-  const kb = Math.max(1, Math.round(pdfBytes.length / 1024));
-  logInfo('Upload', `Received "${file.name || 'report.pdf'}" (${kb} KB, lang: ${language}, flow: ${flowMode}, extractor: ${config.pdfExtractor})`);
-
   const clientAbort = new AbortController();
   const onClose = () => {
     if (!res.writableEnded) clientAbort.abort();
@@ -1076,277 +1335,35 @@ async function handleAnalyze(req, res, config) {
   res.on('close', onClose);
 
   let headersSent = false;
-  const ensureNdjsonHeaders = (meta) => {
-    if (headersSent || res.writableEnded || res.closed) return;
-    headersSent = true;
-    res.writeHead(200, {
-      'content-type': 'application/x-ndjson; charset=utf-8',
-      'cache-control': 'no-store',
-    });
-    writeNdjson(res, meta);
-  };
-
-  if (flowMode === 'full') {
-    try {
-      let totalPages = 1;
-      let readablePages = 1;
-      let splitEnabled = false;
-      let half1Target = 1;
-      const half1Pages = [];
-      const half2Pages = [];
-      let half1Promise = null;
-      let half2Promise = null;
-      let half1Done = false;
-      const half2Buffer = [];
-
-      const flushHalf2Buffer = () => {
-        while (half2Buffer.length > 0) {
-          writeNdjson(res, half2Buffer.shift());
-        }
-      };
-
-      const startHalf1 = () => {
-        if (half1Promise || !half1Pages.length || clientAbort.signal.aborted || res.closed) return;
-        const cleanHalf1 = dedupeRepeatedBoilerplate(half1Pages).join('\n\n');
-        logInfo(
-          'Full PDF',
-          splitEnabled
-            ? `Half 1 ready (${half1Pages.length} page(s)) -> streaming to Kimi immediately while Half 2 extracts`
-            : `All ${half1Pages.length} page(s) ready -> streaming to Kimi`,
-        );
-        half1Promise = streamKimiForText(
-          cleanHalf1,
-          { page: 1, total: totalPages },
-          language,
-          {
-            isFirst: true,
-            isLast: !splitEnabled,
-            isFull: !splitEnabled,
-            totalSegsOverride: splitEnabled ? 2 : 0,
-            logTagPrefix: splitEnabled ? 'Half 1/2' : 'Full PDF',
-            signal: clientAbort.signal,
-          },
-          req,
-          res,
-          config,
-        ).finally(() => {
-          half1Done = true;
-          flushHalf2Buffer();
-        });
-        half1Promise.catch(() => {});
-      };
-
-      const startHalf2 = () => {
-        if (half2Promise || !half2Pages.length || clientAbort.signal.aborted || res.closed) return;
-        const combined = dedupeRepeatedBoilerplate([...half1Pages, ...half2Pages]);
-        const cleanHalf2 = combined.slice(half1Pages.length).join('\n\n');
-        logInfo('Half 2/2', `Extracted (${half2Pages.length} page(s)) -> streaming in parallel`);
-        half2Promise = streamKimiForText(
-          cleanHalf2,
-          { page: half1Pages.length + 1, total: totalPages },
-          language,
-          {
-            isFirst: false,
-            isLast: true,
-            isFull: false,
-            segBase: 1,
-            totalSegsOverride: 2,
-            logTagPrefix: 'Half 2/2',
-            signal: clientAbort.signal,
-            emit: (evt) => {
-              if (half1Done) {
-                flushHalf2Buffer();
-                writeNdjson(res, evt);
-              } else {
-                half2Buffer.push(evt);
-              }
-            },
-          },
-          req,
-          res,
-          config,
-        );
-        half2Promise.catch(() => {});
-      };
-
-      for await (const evt of config.extractPdfStreamImpl({
-        pdfBytes,
-        mode: config.pdfExtractor,
-        signal: clientAbort.signal,
-      })) {
-        if (evt.type === 'info') {
-          totalPages = Number(evt.pages || 1);
-          readablePages = Number(evt.readable_pages || totalPages);
-          splitEnabled = readablePages > 7;
-          half1Target = splitEnabled ? Math.ceil(readablePages / 2) : readablePages;
-          logInfo(
-            'PDF',
-            `Detected ${totalPages} page(s) (digital: ${evt.digital_pages ?? totalPages}, scanned: ${evt.scanned_pages ?? 0})${splitEnabled ? ` -> splitting in half (${half1Target} + ${readablePages - half1Target} pages)` : ''}`,
-          );
-          ensureNdjsonHeaders({
-            type: 'meta',
-            mode: 'full',
-            pages: totalPages,
-            halves: splitEnabled ? 2 : 1,
-            digital: evt.digital_pages ?? totalPages,
-            scanned: evt.scanned_pages ?? 0,
-          });
-        } else if (evt.type === 'page' && evt.text) {
-          logInfo(
-            `Page ${evt.page}/${evt.total}`,
-            `Extracted via ${evt.extractor} in ${evt.ms}ms (${evt.text.length} chars)`,
-          );
-          writeNdjson(res, { type: 'progress', stage: 'extract', done: evt.page, total: evt.total });
-          if (half1Pages.length < half1Target) {
-            half1Pages.push(evt.text);
-            if (half1Pages.length === half1Target) startHalf1();
-          } else {
-            half2Pages.push(evt.text);
-          }
-        }
-      }
-
-      if (!half1Pages.length) throw new Error('No readable text found in PDF');
-      if (!headersSent) ensureNdjsonHeaders({ type: 'meta', mode: 'full', pages: totalPages, halves: splitEnabled ? 2 : 1 });
-
-      // Handle case where fewer readable pages actually extracted than info estimated
-      if (!half1Promise) {
-        splitEnabled = false;
-        startHalf1();
-      }
-      if (half2Pages.length > 0) startHalf2();
-
-      const s1 = await half1Promise;
-      flushHalf2Buffer();
-      const s2 = half2Promise ? await half2Promise : 0;
-      flushHalf2Buffer();
-      const totalSentences = s1 + s2;
-
-      if (res.writableEnded || res.closed) return;
-      if (totalSentences === 0) throw new Error('Could not generate an explanation for this PDF');
-      writeNdjson(res, { type: 'done' });
-      res.end();
-      logInfo('Done', `Full PDF completed (${totalPages} page(s), ${totalSentences} sentence(s) in ${Date.now() - reqStart}ms)`);
-    } catch (err) {
-      clientAbort.abort();
-      if (res.writableEnded || res.closed || err?.name === 'AbortError') {
-        logInfo('Aborted', 'Client closed request');
-        return;
-      }
-      const errMsg = err?.message === TIMEOUT_REASON ? 'Analysis request timed out' : err?.message || 'Could not process PDF';
-      logInfo('Error', errMsg);
-      if (!headersSent && !res.headersSent) sendJson(res, err?.message === TIMEOUT_REASON ? 504 : 502, { error: errMsg });
-      else { writeNdjson(res, { type: 'error', error: errMsg }); res.end(); }
-    } finally {
-      res.off('close', onClose);
-    }
-    return;
-  }
-
-  // Producer: extracts Page 1 first, then continues extracting Pages 2..N in the background.
-  const pageQueue = [];
-  let readableTotal = 0;
-  let extractDone = false;
-  let extractError = null;
-  let wakeConsumer = null;
-  const wake = () => {
-    if (wakeConsumer) {
-      const fn = wakeConsumer;
-      wakeConsumer = null;
-      fn();
-    }
-  };
-
-  const producer = (async () => {
-    try {
-      for await (const evt of config.extractPdfStreamImpl({
-        pdfBytes,
-        mode: config.pdfExtractor,
-        signal: clientAbort.signal,
-      })) {
-        if (evt.type === 'info') {
-          readableTotal = Number(evt.readable_pages ?? evt.pages ?? 1);
-          logInfo(
-            'PDF',
-            `Detected ${evt.pages} page(s) (digital: ${evt.digital_pages ?? evt.pages}, scanned: ${evt.scanned_pages ?? 0})`,
-          );
-          ensureNdjsonHeaders({
-            type: 'meta',
-            mode: 'page',
-            pages: evt.pages,
-            digital: evt.digital_pages ?? evt.pages,
-            scanned: evt.scanned_pages ?? 0,
-          });
-        } else if (evt.type === 'page' && evt.text) {
-          logInfo(
-            `Page ${evt.page}/${evt.total}`,
-            `Extracted via ${evt.extractor} in ${evt.ms}ms (${evt.text.length} chars)`,
-          );
-          writeNdjson(res, { type: 'progress', stage: 'extract', done: evt.page, total: evt.total });
-          pageQueue.push(evt);
-          wake();
-        }
-      }
-    } catch (err) {
-      extractError = err;
-    } finally {
-      extractDone = true;
-      wake();
-    }
-  })();
-
-  let totalSentences = 0;
-  let pagesProcessed = 0;
-
-  try {
-    while (true) {
-      if (pageQueue.length > 0) {
-        const pageInfo = pageQueue.shift();
-        if (!headersSent) {
-          ensureNdjsonHeaders({ type: 'meta', mode: 'page', pages: pageInfo.total || 1 });
-        }
-        pagesProcessed++;
-        const isFirst = pagesProcessed === 1;
-        const isLast =
-          pagesProcessed >= readableTotal ||
-          (extractDone && pageQueue.length === 0) ||
-          pageInfo.page >= pageInfo.total;
-
-        totalSentences += await streamKimiForText(
-          pageInfo.text,
-          { page: pageInfo.page, total: pageInfo.total },
-          language,
-          { isFirst, isLast, isFull: false, signal: clientAbort.signal },
-          req,
-          res,
-          config,
-        );
-        continue;
-      }
-
-      if (extractDone) {
-        if (extractError) throw extractError;
-        break;
-      }
-
-      await new Promise((resolve) => {
-        wakeConsumer = resolve;
+  const emit = (evt) => {
+    if (res.writableEnded || res.closed || clientAbort.signal.aborted) return;
+    if (!headersSent) {
+      headersSent = true;
+      res.writeHead(200, {
+        'content-type': 'application/x-ndjson; charset=utf-8',
+        'cache-control': 'no-store',
       });
     }
+    writeNdjson(res, evt);
+  };
 
-    await producer;
+  try {
+    await runPdfAnalysisPipeline({
+      pdfBytes,
+      fileName: file.name,
+      language,
+      flowMode,
+      signal: clientAbort.signal,
+      emit,
+      req,
+      res,
+      config,
+    });
     if (res.writableEnded || res.closed) return;
-
-    if (totalSentences === 0) {
-      throw new Error('Could not generate an explanation for this PDF');
-    }
-
     writeNdjson(res, { type: 'done' });
     res.end();
-    logInfo('Done', `Completed ${pagesProcessed} page(s), ${totalSentences} sentence(s) in ${Date.now() - reqStart}ms`);
   } catch (err) {
     clientAbort.abort();
-    await producer.catch(() => {});
     if (res.writableEnded || res.closed || err?.name === 'AbortError') {
       logInfo('Aborted', 'Client closed request');
       return;
@@ -1515,6 +1532,289 @@ async function handleTts(req, res, config) {
   }
 }
 
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function encodeWsFrame(opcode, payload = Buffer.alloc(0)) {
+  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+  const len = buf.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = len;
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, buf]);
+}
+
+function consumeWsFrames(state, chunk, maxPayload, onFrame) {
+  state.buf = Buffer.concat([state.buf, chunk]);
+  while (state.buf.length >= 2) {
+    const b0 = state.buf[0];
+    const b1 = state.buf[1];
+    const fin = (b0 & 0x80) !== 0;
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    if (!masked) {
+      const err = new Error('Unmasked client frame');
+      err.wsCode = 1002;
+      throw err;
+    }
+
+    let len = b1 & 0x7f;
+    let offset = 2;
+    if (len === 126) {
+      if (state.buf.length < 4) return;
+      len = state.buf.readUInt16BE(2);
+      offset = 4;
+    } else if (len === 127) {
+      if (state.buf.length < 10) return;
+      const bigLen = state.buf.readBigUInt64BE(2);
+      if (bigLen > BigInt(maxPayload)) {
+        const err = new Error('Payload too large');
+        err.wsCode = 1009;
+        throw err;
+      }
+      len = Number(bigLen);
+      offset = 10;
+    }
+
+    if (len > maxPayload) {
+      const err = new Error('Payload too large');
+      err.wsCode = 1009;
+      throw err;
+    }
+    if (state.buf.length < offset + 4 + len) return;
+
+    const mask = state.buf.subarray(offset, offset + 4);
+    const payload = Buffer.from(state.buf.subarray(offset + 4, offset + 4 + len));
+    for (let i = 0; i < len; i++) payload[i] ^= mask[i & 3];
+    state.buf = state.buf.subarray(offset + 4 + len);
+
+    if (opcode >= 0x8) {
+      onFrame(opcode, payload);
+      continue;
+    }
+
+    if (opcode !== 0) {
+      state.fragOpcode = opcode;
+      state.fragChunks = [payload];
+      state.fragLen = payload.length;
+    } else if (state.fragOpcode) {
+      state.fragLen += payload.length;
+      if (state.fragLen > maxPayload) {
+        const err = new Error('Payload too large');
+        err.wsCode = 1009;
+        throw err;
+      }
+      state.fragChunks.push(payload);
+    }
+
+    if (fin && state.fragOpcode) {
+      const full = state.fragChunks.length === 1 ? state.fragChunks[0] : Buffer.concat(state.fragChunks);
+      const finalOpcode = state.fragOpcode;
+      state.fragOpcode = 0;
+      state.fragChunks = [];
+      state.fragLen = 0;
+      onFrame(finalOpcode, full);
+    }
+  }
+}
+
+function handleAnalyzeWebSocket(req, socket, head, config) {
+  const key = req.headers['sec-websocket-key'];
+  if (!key || String(req.headers.upgrade || '').toLowerCase() !== 'websocket') {
+    socket.destroy();
+    return;
+  }
+
+  const accept = createHash('sha1').update(`${key}${WS_GUID}`).digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+  );
+
+  let closed = false;
+  let activeAbort = null;
+  let pendingStart = null;
+
+  const sendFrame = (opcode, payload) => {
+    if (closed || socket.destroyed || socket.writableEnded) return;
+    socket.write(encodeWsFrame(opcode, payload));
+  };
+  const sendWsJson = (obj) => sendFrame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'));
+
+  const abortActive = () => {
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
+  };
+
+  const closeSocket = (code = 1000) => {
+    if (closed) return;
+    closed = true;
+    abortActive();
+    if (!socket.destroyed && !socket.writableEnded) {
+      const b = Buffer.allocUnsafe(2);
+      b.writeUInt16BE(code, 0);
+      socket.end(encodeWsFrame(0x8, b));
+    }
+  };
+
+  const startRun = async (meta, pdfBytes) => {
+    abortActive();
+    if (config.pdfExtractor === 'vision') {
+      sendWsJson({ type: 'error', error: 'Use HTTP endpoint for legacy vision mode' });
+      return;
+    }
+    if (!config.kimiApiKey) {
+      sendWsJson({ type: 'error', error: 'KIMI_API_KEY is not configured on the server' });
+      return;
+    }
+    if (!pdfBytes?.length || !pdfBytes.subarray(0, 1024).toString('latin1').includes('%PDF-')) {
+      sendWsJson({ type: 'error', error: 'Only valid PDF files are supported' });
+      return;
+    }
+
+    const runAbort = new AbortController();
+    activeAbort = runAbort;
+    const language = String(meta?.language || 'en').trim().toLowerCase();
+    const flowMode = String(meta?.mode || 'full').trim().toLowerCase() === 'full' ? 'full' : 'page';
+    const voice = config.ttsVoices[language] || config.ttsVoices.en;
+
+    let nextSeq = 0;
+    let ttsActive = 0;
+    const ttsQueue = [];
+    const ttsPendingPromises = [];
+
+    const pumpTtsQueue = () => {
+      while (ttsActive < WORKER_POOL_SIZE && ttsQueue.length > 0 && !runAbort.signal.aborted && !closed) {
+        const item = ttsQueue.shift();
+        ttsActive++;
+        const t0 = Date.now();
+        config.ttsImpl({
+          text: item.text,
+          voice,
+          rate: config.ttsRate,
+          signal: runAbort.signal,
+        })
+          .then((mp3) => {
+            if (runAbort.signal.aborted || closed) return;
+            logInfo('TTS WS', `[#${item.seq}] ${voice} -> ${(mp3.length / 1024).toFixed(1)} KB MP3 in ${Date.now() - t0}ms`);
+            const packet = Buffer.allocUnsafe(4 + mp3.length);
+            packet.writeUInt32BE(item.seq, 0);
+            mp3.copy(packet, 4);
+            sendFrame(0x2, packet);
+          })
+          .catch((err) => {
+            if (runAbort.signal.aborted || closed || err?.name === 'AbortError') return;
+            logInfo('TTS WS Fallback', `[#${item.seq}] ${err.message}`);
+            sendWsJson({ type: 'tts_fallback', seq: item.seq, text: item.text, language });
+          })
+          .finally(() => {
+            ttsActive--;
+            item.resolveDone();
+            pumpTtsQueue();
+          });
+      }
+    };
+
+    const enqueueTts = (seq, text) => {
+      let resolveDone;
+      const done = new Promise((r) => { resolveDone = r; });
+      ttsPendingPromises.push(done);
+      ttsQueue.push({ seq, text, resolveDone });
+      pumpTtsQueue();
+    };
+
+    try {
+      await runPdfAnalysisPipeline({
+        pdfBytes,
+        fileName: meta?.name,
+        language,
+        flowMode,
+        signal: runAbort.signal,
+        emit: (evt) => {
+          if (runAbort.signal.aborted || closed) return;
+          if (evt.type === 'sentence' && evt.text) {
+            const seq = nextSeq++;
+            sendWsJson({ type: 'sentence', seq, page: evt.page, text: evt.text });
+            enqueueTts(seq, evt.text);
+          } else {
+            sendWsJson(evt);
+          }
+        },
+        req,
+        res: null,
+        config,
+      });
+
+      await Promise.all(ttsPendingPromises);
+      if (runAbort.signal.aborted || closed) return;
+      sendWsJson({ type: 'done', sentences: nextSeq });
+    } catch (err) {
+      runAbort.abort();
+      for (const item of ttsQueue.splice(0)) item.resolveDone();
+      if (closed || runAbort.signal.aborted && err?.name === 'AbortError') {
+        logInfo('WS Aborted', 'Client closed or restarted request');
+        return;
+      }
+      if (err?.name === 'AbortError') return;
+      const errMsg = err?.message === TIMEOUT_REASON ? 'Analysis request timed out' : err?.message || 'Could not process PDF';
+      logInfo('WS Error', errMsg);
+      sendWsJson({ type: 'error', error: errMsg });
+    } finally {
+      if (activeAbort === runAbort) activeAbort = null;
+    }
+  };
+
+  const state = { buf: Buffer.alloc(0), fragOpcode: 0, fragChunks: [], fragLen: 0 };
+  const onData = (chunk) => {
+    try {
+      consumeWsFrames(state, chunk, MAX_UPLOAD_BYTES + 4096, (opcode, payload) => {
+        if (opcode === 0x8) {
+          closeSocket(1000);
+        } else if (opcode === 0x9) {
+          sendFrame(0xA, payload);
+        } else if (opcode === 0x1) {
+          let msg;
+          try { msg = JSON.parse(payload.toString('utf8')); } catch { return; }
+          if (msg?.type === 'abort') {
+            pendingStart = null;
+            abortActive();
+          } else if (msg?.type === 'start') {
+            abortActive();
+            pendingStart = msg;
+          }
+        } else if (opcode === 0x2) {
+          const meta = pendingStart || {};
+          pendingStart = null;
+          startRun(meta, payload).catch(() => {});
+        }
+      });
+    } catch (err) {
+      closeSocket(err.wsCode || 1002);
+    }
+  };
+
+  socket.on('data', onData);
+  socket.on('close', () => { closed = true; abortActive(); });
+  socket.on('error', () => { closed = true; abortActive(); });
+  if (head?.length) onData(head);
+}
+
 export function createAppServer(options = {}) {
   const jobs = new Map();
   const pruneJobs = () => {
@@ -1578,7 +1878,7 @@ export function createAppServer(options = {}) {
     });
   }
 
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     const pathname = new URL(req.url || '/', 'http://localhost').pathname;
     let task;
     if (pathname === '/api/analyze') {
@@ -1597,6 +1897,17 @@ export function createAppServer(options = {}) {
       else res.end();
     });
   });
+
+  server.on('upgrade', (req, socket, head) => {
+    const pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    if (pathname === '/ws') {
+      handleAnalyzeWebSocket(req, socket, head, config);
+    } else {
+      socket.destroy();
+    }
+  });
+
+  return server;
 }
 
 /**

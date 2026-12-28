@@ -1,6 +1,7 @@
 // The one API call of this page. Put the address of your API here; nothing else has to change.
 window.API = {
   url: '/api/analyze',     // local server proxy endpoint (keeps API key on the server)
+  wsUrl: '/ws',            // WebSocket endpoint for real-time sentence -> parallel audio streaming
   jobsUrl: '/api/analyze/jobs', // polling endpoint for multi-page background jobs
   ttsUrl: '/api/tts',      // Microsoft Edge neural TTS endpoint (returns MP3)
   pollMs: 2500,            // milliseconds between job status polls
@@ -79,9 +80,103 @@ window.pollApiJob = async function (jobId, signal) {
   };
 };
 
-window.askApiStream = async function (pdf, language, { mode = 'full', signal, onMeta, onProgress, onSentence } = {}) {
+async function askViaWebSocket(pdf, language, { mode = 'full', signal, onMeta, onProgress, onSentence, onAudio, onTtsFallback } = {}, A) {
+  const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const wsPath = A.wsUrl || '/ws';
+  const wsUrl = /^wss?:\/\//.test(wsPath) ? wsPath : `${wsProto}//${location.host}${wsPath}`;
+  const pdfBytes = await pdf.arrayBuffer();
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    ws.binaryType = 'arraybuffer';
+    let settled = false;
+    let started = false;
+    let gotAny = false;
+    let idleTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(idleTimer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const resetIdle = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          try { ws.close(); } catch {}
+          reject(new Error('WebSocket timeout'));
+        }
+      }, (A.timeout || 180) * 1000);
+    };
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(val);
+    };
+    const onAbort = () => {
+      try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'abort' })); ws.close(); } catch {}
+      finish(reject, new DOMException('Aborted', 'AbortError'));
+    };
+    if (signal?.aborted) { onAbort(); return; }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    resetIdle();
+
+    ws.onopen = () => {
+      if (signal?.aborted || settled) { try { ws.close(); } catch {} return; }
+      ws.send(JSON.stringify({ type: 'start', language, mode, name: pdf.name || 'report.pdf', size: pdf.size }));
+      ws.send(pdfBytes);
+    };
+
+    ws.onmessage = (evt) => {
+      if (settled) return;
+      resetIdle();
+      if (evt.data instanceof ArrayBuffer) {
+        if (evt.data.byteLength <= 4) return;
+        const seq = new DataView(evt.data).getUint32(0);
+        onAudio?.(evt.data.slice(4), seq);
+        return;
+      }
+      if (typeof evt.data !== 'string') return;
+      let msg;
+      try { msg = JSON.parse(evt.data); } catch { return; }
+      if (msg.type === 'meta') { started = true; onMeta?.(msg); }
+      else if (msg.type === 'progress') { started = true; onProgress?.(msg); }
+      else if (msg.type === 'sentence' && msg.text) { started = true; gotAny = true; onSentence?.(msg.text, msg.seq); }
+      else if (msg.type === 'tts_fallback') { started = true; onTtsFallback?.(msg.seq, msg.text, msg.language); }
+      else if (msg.type === 'error') {
+        try { ws.close(); } catch {}
+        finish(reject, Object.assign(new Error(msg.error || 'WebSocket stream error'), { fallbackHttp: !started }));
+      } else if (msg.type === 'done') {
+        try { ws.close(); } catch {}
+        if (!gotAny) finish(reject, new Error('no answer in the response'));
+        else finish(resolve, { streamed: true, via: 'ws' });
+      }
+    };
+
+    ws.onerror = () => {
+      if (!settled) finish(reject, Object.assign(new Error('WebSocket connection error'), { fallbackHttp: !started }));
+    };
+    ws.onclose = () => {
+      if (!settled) finish(reject, Object.assign(new Error('WebSocket closed unexpectedly'), { fallbackHttp: !started }));
+    };
+  });
+}
+
+window.askApiStream = async function (pdf, language, { mode = 'full', signal, onMeta, onProgress, onSentence, onAudio, onTtsFallback } = {}) {
   const A = window.API;
   if (!A.url) throw new Error('no address');
+
+  if (typeof WebSocket === 'function' && onAudio && (!A.url || A.url.startsWith('/'))) {
+    try {
+      return await askViaWebSocket(pdf, language, { mode, signal, onMeta, onProgress, onSentence, onAudio, onTtsFallback }, A);
+    } catch (err) {
+      if (err?.name === 'AbortError' || signal?.aborted || !err?.fallbackHttp) throw err;
+    }
+  }
+
   const form = new FormData();
   form.append(A.fileField, pdf, pdf.name);
   form.append(A.languageField, language);
