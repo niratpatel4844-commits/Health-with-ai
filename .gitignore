@@ -3,8 +3,9 @@
 .env.*
 !.env.example
 
-# Never commit uploaded or test medical PDFs
+# Never commit uploaded PDFs, saved folders, or patient extracted text
 *.pdf
+uploads/
 
 # Node.js
 node_modules/

@@ -4,9 +4,9 @@ A web app with an interactive 3D avatar that extracts medical report PDFs locall
 
 ## Features
 
-- **Local PDF Extraction ([extract_pdf.py](extract_pdf.py))**: Uses fast `PyMuPDF` for digital PDFs and automatically falls back to `Docling` for scanned/image-based pages. PDFs longer than 7 readable pages are split into halves and processed in parallel.
-- **Streaming AI Explanation ([server.mjs](server.mjs))**: Streams sentence-by-sentence explanations from Kimi (`kimi-linear-48b` via OpenAI-compatible SSE chat completions).
-- **Neural Voice + Lip-Synced 3D Guide ([tts_worker.py](tts_worker.py), [doctor3d.js](doctor3d.js))**: Uses a warm pool of persistent `edge-tts` Python workers for Microsoft Edge Neural voices, with Web Audio amplitude analysis driving the Three.js avatar's mouth movement (plus browser `SpeechSynthesis` / eSpeak NG fallback in [voice.js](voice.js)).
+- **Local PDF Extraction ([extract_pdf.py](extract_pdf.py))**: Uses fast `PyMuPDF` for digital PDFs and automatically falls back to `Docling` for scanned/image-based pages. PDFs longer than 3 readable pages start the first 3 pages immediately and process remaining pages in background batches.
+- **Per-Upload Archive (`uploads/`)**: Saves each uploaded PDF (`original.pdf`), page-wise text (`pages/page_*.txt`), split-wise text (`split_*.txt`), and `full_extracted.txt` in its own dedicated subfolder under `uploads/` (excluded from Git in `.gitignore` and blocked from HTTP static serving).
+- **WebSocket Streaming + Parallel Voice ([server.mjs](server.mjs), [tts_worker.py](tts_worker.py), [doctor3d.js](doctor3d.js))**: Streams Kimi sentences over WebSocket (`/ws`) and runs a warm pool of 3 persistent `edge-tts` Python workers immediately from Sentence 1 onward, with HTTP `/api/analyze` + `/api/tts` fallback, Web Audio lip sync, and browser `SpeechSynthesis` / eSpeak NG fallback in [voice.js](voice.js).
 - **Multilingual Reset & Privacy**: Switching languages stops any in-flight extraction/audio and resets the upload screen. Server static serving blocks `.env` and backend source files from HTTP access.
 
 ## Prerequisites
@@ -108,6 +108,7 @@ Open the URL printed in your terminal:
 - `background.js` — Animated neural network canvas background
 - `voice.js`, `voice/` — Fallback device `SpeechSynthesis` and eSpeak NG WebAssembly voice
 - `fonts/`, `lib/` — Bundled Figtree/Anek Devanagari fonts and Three.js (`0.180.0`)
+- `uploads/` — Auto-created local folder storing each uploaded PDF in its own subfolder (`original.pdf`, `split_*.txt`, `pages/page_*.txt`, `full_extracted.txt`); ignored in `.gitignore`
 - `.env.example` — Template for environment configuration
 
 ## Licences & Third-Party Assets

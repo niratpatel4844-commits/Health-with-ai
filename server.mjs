@@ -46,6 +46,11 @@ const BLOCKED_FILES = new Set([
   'README.md',
 ]);
 
+const BLOCKED_DIRS = new Set([
+  'uploads',
+  '__pycache__',
+]);
+
 const DOCTOR_STREAM_PROMPTS = {
   en: [
     'You are a warm, calm, experienced family doctor speaking directly to a patient about their report in very simple, reassuring everyday English.',
@@ -703,6 +708,7 @@ function resolveStaticPath(rootDir, urlPath) {
 
   const segments = cleanPath.split('/').filter(Boolean);
   if (segments.some((s) => s.startsWith('.') || s === '..')) return null;
+  if (BLOCKED_DIRS.has(segments[0])) return null;
   if (segments.length === 1 && BLOCKED_FILES.has(segments[0])) return null;
 
   const resolvedRoot = path.resolve(rootDir);
@@ -1032,6 +1038,61 @@ async function streamKimiForText(text, basePageInfo, language, opts, req, res, c
   return total;
 }
 
+function sanitizeReportSlug(fileName) {
+  const base = path.basename(String(fileName || 'report.pdf')).replace(/\.pdf$/i, '');
+  const clean = base.replace(/[^A-Za-z0-9._-]+/g, '_').replace(/^[._-]+|[._-]+$/g, '').slice(0, 48);
+  return clean || 'report';
+}
+
+function formatUploadTimestamp(date = new Date()) {
+  return date.toISOString().replace('T', '_').replace(/:/g, '-').slice(0, 19);
+}
+
+/**
+ * Create a per-upload folder under uploads/ storing original.pdf, split-wise text, page-wise text, and full_extracted.txt.
+ */
+function createReportStorage({ uploadsDir, fileName, pdfBytes }) {
+  const folderName = `${sanitizeReportSlug(fileName)}_${formatUploadTimestamp()}_${randomUUID().slice(0, 6)}`;
+  const reportDir = path.join(uploadsDir, folderName);
+  const pagesDir = path.join(reportDir, 'pages');
+  const writes = [];
+  const initPromise = (async () => {
+    await fs.mkdir(pagesDir, { recursive: true });
+    await fs.writeFile(path.join(reportDir, 'original.pdf'), pdfBytes);
+  })();
+  initPromise.catch(() => {});
+
+  const queueWrite = (task) => {
+    const p = initPromise.then(task).catch((err) => {
+      logInfo('Storage Error', err.message);
+    });
+    writes.push(p);
+    return p;
+  };
+
+  return {
+    folderName,
+    reportDir,
+    savePage(pageNum, text) {
+      return queueWrite(() => fs.writeFile(path.join(pagesDir, `page_${pageNum}.txt`), String(text || ''), 'utf8'));
+    },
+    saveSplit(splitIndex, firstPage, lastPage, text) {
+      const span = firstPage === lastPage ? `page_${firstPage}` : `pages_${firstPage}-${lastPage}`;
+      return queueWrite(() =>
+        fs.writeFile(path.join(reportDir, `split_${splitIndex}_${span}.txt`), String(text || ''), 'utf8'),
+      );
+    },
+    saveFull(pages) {
+      const body = pages.map((p) => `--- Page ${p.page} ---\n${p.text}`).join('\n\n');
+      return queueWrite(() => fs.writeFile(path.join(reportDir, 'full_extracted.txt'), body, 'utf8'));
+    },
+    async flush() {
+      await initPromise.catch((err) => { logInfo('Storage Error', err.message); });
+      await Promise.allSettled(writes);
+    },
+  };
+}
+
 /**
  * Extract PDF pages and stream Kimi sentences in full (first-3 + background) or page-by-page mode.
  */
@@ -1039,177 +1100,111 @@ async function runPdfAnalysisPipeline({ pdfBytes, fileName, language, flowMode, 
   const reqStart = Date.now();
   const kb = Math.max(1, Math.round(pdfBytes.length / 1024));
   logInfo('Upload', `Received "${fileName || 'report.pdf'}" (${kb} KB, lang: ${language}, flow: ${flowMode}, extractor: ${config.pdfExtractor})`);
+  const storage = config.uploadsDir ? createReportStorage({ uploadsDir: config.uploadsDir, fileName, pdfBytes }) : null;
+  if (storage) logInfo('Storage', `Saving report to uploads/${storage.folderName}`);
 
-  if (flowMode === 'full') {
-    let totalPages = 1;
-    let readablePages = 1;
-    let splitEnabled = false;
-    let batchSizes = [1];
-    const allPages = [];
-    const scheduledBatches = [];
-    let activeEmitIdx = 0;
-    let bgChain = Promise.resolve();
-    let nextBatchStart = 0;
+  try {
+    if (flowMode === 'full') {
+      let totalPages = 1;
+      let readablePages = 1;
+      let splitEnabled = false;
+      let batchSizes = [1];
+      const allPages = [];
+      const scheduledBatches = [];
+      let activeEmitIdx = 0;
+      let bgChain = Promise.resolve();
+      let nextBatchStart = 0;
 
-    const advanceEmitter = () => {
-      while (activeEmitIdx < scheduledBatches.length && scheduledBatches[activeEmitIdx].done) {
-        activeEmitIdx++;
-        const next = scheduledBatches[activeEmitIdx];
-        if (next && !signal.aborted) {
-          while (next.events.length > 0) emit(next.events.shift());
+      const advanceEmitter = () => {
+        while (activeEmitIdx < scheduledBatches.length && scheduledBatches[activeEmitIdx].done) {
+          activeEmitIdx++;
+          const next = scheduledBatches[activeEmitIdx];
+          if (next && !signal.aborted) {
+            while (next.events.length > 0) emit(next.events.shift());
+          }
         }
-      }
-    };
-
-    const scheduleBatch = (startIdx, endIdx, startPage, isLastBatch) => {
-      if (endIdx <= startIdx || signal.aborted) return;
-      const bIdx = scheduledBatches.length;
-      const entry = { events: [], done: false, promise: null };
-      scheduledBatches.push(entry);
-
-      const combined = dedupeRepeatedBoilerplate(allPages.slice(0, endIdx).map((p) => p.text));
-      const batchText = combined.slice(startIdx, endIdx).join('\n\n');
-      const pageCount = endIdx - startIdx;
-
-      const runBatch = () => {
-        if (signal.aborted) {
-          entry.done = true;
-          advanceEmitter();
-          return Promise.resolve(0);
-        }
-        const segTotal = Math.max(scheduledBatches.length, batchSizes.length);
-        logInfo(
-          bIdx === 0 ? (splitEnabled ? 'Part 1' : 'Full PDF') : `Background ${bIdx + 1}/${segTotal}`,
-          `${bIdx === 0 && splitEnabled ? 'First ' : ''}${pageCount} page(s) ready -> streaming to Kimi`,
-        );
-        return streamKimiForText(
-          batchText,
-          { page: startPage, total: totalPages },
-          language,
-          {
-            isFirst: bIdx === 0,
-            isLast: isLastBatch,
-            isFull: !splitEnabled,
-            segBase: bIdx,
-            totalSegsOverride: splitEnabled ? segTotal : 0,
-            logTagPrefix: splitEnabled ? `Batch ${bIdx + 1}/${segTotal}` : 'Full PDF',
-            signal,
-            emit: (evt) => {
-              if (bIdx === activeEmitIdx) emit(evt);
-              else entry.events.push(evt);
-            },
-          },
-          req,
-          res,
-          config,
-        ).finally(() => {
-          entry.done = true;
-          advanceEmitter();
-        });
       };
 
-      if (bIdx === 0) {
-        entry.promise = runBatch();
-        entry.promise.catch(() => {});
-      } else {
-        bgChain = bgChain.then(runBatch, runBatch);
-        entry.promise = bgChain;
-        entry.promise.catch(() => {});
-      }
-    };
-
-    for await (const evt of config.extractPdfStreamImpl({
-      pdfBytes,
-      mode: config.pdfExtractor,
-      signal,
-    })) {
-      if (evt.type === 'info') {
-        totalPages = Number(evt.pages || 1);
-        readablePages = Number(evt.readable_pages || totalPages);
-        splitEnabled = readablePages > FIRST_BATCH_PAGES;
-        batchSizes = planPdfBatches(readablePages);
-        logInfo(
-          'PDF',
-          `Detected ${totalPages} page(s) (digital: ${evt.digital_pages ?? totalPages}, scanned: ${evt.scanned_pages ?? 0})${splitEnabled ? ` -> first ${FIRST_BATCH_PAGES} page(s) immediate + ${batchSizes.slice(1).join('+')} background` : ''}`,
-        );
-        emit({
-          type: 'meta',
-          mode: 'full',
-          pages: totalPages,
-          batches: batchSizes.length,
-          digital: evt.digital_pages ?? totalPages,
-          scanned: evt.scanned_pages ?? 0,
-        });
-      } else if (evt.type === 'page' && evt.text) {
-        logInfo(
-          `Page ${evt.page}/${evt.total}`,
-          `Extracted via ${evt.extractor} in ${evt.ms}ms (${evt.text.length} chars)`,
-        );
-        emit({ type: 'progress', stage: 'extract', done: evt.page, total: evt.total });
-        allPages.push({ page: evt.page, text: evt.text });
-
+      const scheduleBatch = (startIdx, endIdx, startPage, isLastBatch) => {
+        if (endIdx <= startIdx || signal.aborted) return;
         const bIdx = scheduledBatches.length;
-        const targetSize = batchSizes[bIdx] ?? FIRST_BATCH_PAGES;
-        const haveEnough = allPages.length - nextBatchStart >= targetSize;
-        if (haveEnough && bIdx < batchSizes.length - 1) {
-          const endIdx = nextBatchStart + targetSize;
-          scheduleBatch(nextBatchStart, endIdx, allPages[nextBatchStart].page, false);
-          nextBatchStart = endIdx;
+        const entry = { events: [], done: false, promise: null };
+        scheduledBatches.push(entry);
+
+        const combined = dedupeRepeatedBoilerplate(allPages.slice(0, endIdx).map((p) => p.text));
+        const batchText = combined.slice(startIdx, endIdx).join('\n\n');
+        const pageCount = endIdx - startIdx;
+        const firstPageNum = allPages[startIdx].page;
+        const lastPageNum = allPages[endIdx - 1].page;
+        storage?.saveSplit(bIdx + 1, firstPageNum, lastPageNum, batchText);
+
+        const runBatch = () => {
+          if (signal.aborted) {
+            entry.done = true;
+            advanceEmitter();
+            return Promise.resolve(0);
+          }
+          const segTotal = Math.max(scheduledBatches.length, batchSizes.length);
+          logInfo(
+            bIdx === 0 ? (splitEnabled ? 'Part 1' : 'Full PDF') : `Background ${bIdx + 1}/${segTotal}`,
+            `${bIdx === 0 && splitEnabled ? 'First ' : ''}${pageCount} page(s) ready -> streaming to Kimi`,
+          );
+          return streamKimiForText(
+            batchText,
+            { page: startPage, total: totalPages },
+            language,
+            {
+              isFirst: bIdx === 0,
+              isLast: isLastBatch,
+              isFull: !splitEnabled,
+              segBase: bIdx,
+              totalSegsOverride: splitEnabled ? segTotal : 0,
+              logTagPrefix: splitEnabled ? `Batch ${bIdx + 1}/${segTotal}` : 'Full PDF',
+              signal,
+              emit: (evt) => {
+                if (bIdx === activeEmitIdx) emit(evt);
+                else entry.events.push(evt);
+              },
+            },
+            req,
+            res,
+            config,
+          ).finally(() => {
+            entry.done = true;
+            advanceEmitter();
+          });
+        };
+
+        if (bIdx === 0) {
+          entry.promise = runBatch();
+          entry.promise.catch(() => {});
+        } else {
+          bgChain = bgChain.then(runBatch, runBatch);
+          entry.promise = bgChain;
+          entry.promise.catch(() => {});
         }
-      }
-    }
+      };
 
-    if (!allPages.length) throw new Error('No readable text found in PDF');
-
-    if (allPages.length > nextBatchStart) {
-      if (nextBatchStart === 0) splitEnabled = false;
-      scheduleBatch(nextBatchStart, allPages.length, allPages[nextBatchStart].page, true);
-      nextBatchStart = allPages.length;
-    }
-
-    let totalSentences = 0;
-    for (const batch of scheduledBatches) {
-      totalSentences += await batch.promise;
-    }
-    advanceEmitter();
-    if (signal.aborted) return 0;
-    if (totalSentences === 0) throw new Error('Could not generate an explanation for this PDF');
-    logInfo('Done', `Full PDF completed (${totalPages} page(s), ${totalSentences} sentence(s) in ${Date.now() - reqStart}ms)`);
-    return totalSentences;
-  }
-
-  // Producer: extracts Page 1 first, then continues extracting Pages 2..N in the background.
-  const pageQueue = [];
-  let readableTotal = 0;
-  let extractDone = false;
-  let extractError = null;
-  let wakeConsumer = null;
-  const wake = () => {
-    if (wakeConsumer) {
-      const fn = wakeConsumer;
-      wakeConsumer = null;
-      fn();
-    }
-  };
-
-  const producer = (async () => {
-    try {
       for await (const evt of config.extractPdfStreamImpl({
         pdfBytes,
         mode: config.pdfExtractor,
         signal,
       })) {
         if (evt.type === 'info') {
-          readableTotal = Number(evt.readable_pages ?? evt.pages ?? 1);
+          totalPages = Number(evt.pages || 1);
+          readablePages = Number(evt.readable_pages || totalPages);
+          splitEnabled = readablePages > FIRST_BATCH_PAGES;
+          batchSizes = planPdfBatches(readablePages);
           logInfo(
             'PDF',
-            `Detected ${evt.pages} page(s) (digital: ${evt.digital_pages ?? evt.pages}, scanned: ${evt.scanned_pages ?? 0})`,
+            `Detected ${totalPages} page(s) (digital: ${evt.digital_pages ?? totalPages}, scanned: ${evt.scanned_pages ?? 0})${splitEnabled ? ` -> first ${FIRST_BATCH_PAGES} page(s) immediate + ${batchSizes.slice(1).join('+')} background` : ''}`,
           );
           emit({
             type: 'meta',
-            mode: 'page',
-            pages: evt.pages,
-            digital: evt.digital_pages ?? evt.pages,
+            mode: 'full',
+            pages: totalPages,
+            batches: batchSizes.length,
+            digital: evt.digital_pages ?? totalPages,
             scanned: evt.scanned_pages ?? 0,
           });
         } else if (evt.type === 'page' && evt.text) {
@@ -1218,62 +1213,144 @@ async function runPdfAnalysisPipeline({ pdfBytes, fileName, language, flowMode, 
             `Extracted via ${evt.extractor} in ${evt.ms}ms (${evt.text.length} chars)`,
           );
           emit({ type: 'progress', stage: 'extract', done: evt.page, total: evt.total });
-          pageQueue.push(evt);
-          wake();
+          allPages.push({ page: evt.page, text: evt.text });
+          storage?.savePage(evt.page, evt.text);
+
+          const bIdx = scheduledBatches.length;
+          const targetSize = batchSizes[bIdx] ?? FIRST_BATCH_PAGES;
+          const haveEnough = allPages.length - nextBatchStart >= targetSize;
+          if (haveEnough && bIdx < batchSizes.length - 1) {
+            const endIdx = nextBatchStart + targetSize;
+            scheduleBatch(nextBatchStart, endIdx, allPages[nextBatchStart].page, false);
+            nextBatchStart = endIdx;
+          }
         }
       }
+
+      if (!allPages.length) throw new Error('No readable text found in PDF');
+      storage?.saveFull(allPages);
+
+      if (allPages.length > nextBatchStart) {
+        if (nextBatchStart === 0) splitEnabled = false;
+        scheduleBatch(nextBatchStart, allPages.length, allPages[nextBatchStart].page, true);
+        nextBatchStart = allPages.length;
+      }
+
+      let totalSentences = 0;
+      for (const batch of scheduledBatches) {
+        totalSentences += await batch.promise;
+      }
+      advanceEmitter();
+      if (signal.aborted) return 0;
+      if (totalSentences === 0) throw new Error('Could not generate an explanation for this PDF');
+      logInfo('Done', `Full PDF completed (${totalPages} page(s), ${totalSentences} sentence(s) in ${Date.now() - reqStart}ms)`);
+      return totalSentences;
+    }
+
+    // Producer: extracts Page 1 first, then continues extracting Pages 2..N in the background.
+    const pageQueue = [];
+    const collectedPages = [];
+    let readableTotal = 0;
+    let extractDone = false;
+    let extractError = null;
+    let wakeConsumer = null;
+    const wake = () => {
+      if (wakeConsumer) {
+        const fn = wakeConsumer;
+        wakeConsumer = null;
+        fn();
+      }
+    };
+
+    const producer = (async () => {
+      try {
+        for await (const evt of config.extractPdfStreamImpl({
+          pdfBytes,
+          mode: config.pdfExtractor,
+          signal,
+        })) {
+          if (evt.type === 'info') {
+            readableTotal = Number(evt.readable_pages ?? evt.pages ?? 1);
+            logInfo(
+              'PDF',
+              `Detected ${evt.pages} page(s) (digital: ${evt.digital_pages ?? evt.pages}, scanned: ${evt.scanned_pages ?? 0})`,
+            );
+            emit({
+              type: 'meta',
+              mode: 'page',
+              pages: evt.pages,
+              digital: evt.digital_pages ?? evt.pages,
+              scanned: evt.scanned_pages ?? 0,
+            });
+          } else if (evt.type === 'page' && evt.text) {
+            logInfo(
+              `Page ${evt.page}/${evt.total}`,
+              `Extracted via ${evt.extractor} in ${evt.ms}ms (${evt.text.length} chars)`,
+            );
+            emit({ type: 'progress', stage: 'extract', done: evt.page, total: evt.total });
+            collectedPages.push({ page: evt.page, text: evt.text });
+            storage?.savePage(evt.page, evt.text);
+            storage?.saveSplit(evt.page, evt.page, evt.page, evt.text);
+            pageQueue.push(evt);
+            wake();
+          }
+        }
+        if (collectedPages.length) storage?.saveFull(collectedPages);
+      } catch (err) {
+        extractError = err;
+      } finally {
+        extractDone = true;
+        wake();
+      }
+    })();
+
+    let totalSentences = 0;
+    let pagesProcessed = 0;
+
+    try {
+      while (!signal.aborted) {
+        if (pageQueue.length > 0) {
+          const pageInfo = pageQueue.shift();
+          pagesProcessed++;
+          const isFirst = pagesProcessed === 1;
+          const isLast =
+            pagesProcessed >= readableTotal ||
+            (extractDone && pageQueue.length === 0) ||
+            pageInfo.page >= pageInfo.total;
+
+          totalSentences += await streamKimiForText(
+            pageInfo.text,
+            { page: pageInfo.page, total: pageInfo.total },
+            language,
+            { isFirst, isLast, isFull: false, signal, emit },
+            req,
+            res,
+            config,
+          );
+          continue;
+        }
+
+        if (extractDone) {
+          if (extractError) throw extractError;
+          break;
+        }
+
+        await new Promise((resolve) => {
+          wakeConsumer = resolve;
+        });
+      }
+
+      await producer;
+      if (signal.aborted) return 0;
+      if (totalSentences === 0) throw new Error('Could not generate an explanation for this PDF');
+      logInfo('Done', `Completed ${pagesProcessed} page(s), ${totalSentences} sentence(s) in ${Date.now() - reqStart}ms`);
+      return totalSentences;
     } catch (err) {
-      extractError = err;
-    } finally {
-      extractDone = true;
-      wake();
+      await producer.catch(() => {});
+      throw err;
     }
-  })();
-
-  let totalSentences = 0;
-  let pagesProcessed = 0;
-
-  try {
-    while (!signal.aborted) {
-      if (pageQueue.length > 0) {
-        const pageInfo = pageQueue.shift();
-        pagesProcessed++;
-        const isFirst = pagesProcessed === 1;
-        const isLast =
-          pagesProcessed >= readableTotal ||
-          (extractDone && pageQueue.length === 0) ||
-          pageInfo.page >= pageInfo.total;
-
-        totalSentences += await streamKimiForText(
-          pageInfo.text,
-          { page: pageInfo.page, total: pageInfo.total },
-          language,
-          { isFirst, isLast, isFull: false, signal, emit },
-          req,
-          res,
-          config,
-        );
-        continue;
-      }
-
-      if (extractDone) {
-        if (extractError) throw extractError;
-        break;
-      }
-
-      await new Promise((resolve) => {
-        wakeConsumer = resolve;
-      });
-    }
-
-    await producer;
-    if (signal.aborted) return 0;
-    if (totalSentences === 0) throw new Error('Could not generate an explanation for this PDF');
-    logInfo('Done', `Completed ${pagesProcessed} page(s), ${totalSentences} sentence(s) in ${Date.now() - reqStart}ms`);
-    return totalSentences;
-  } catch (err) {
-    await producer.catch(() => {});
-    throw err;
+  } finally {
+    await storage?.flush();
   }
 }
 
@@ -1836,6 +1913,7 @@ export function createAppServer(options = {}) {
 
   const config = {
     rootDir: options.rootDir || ROOT,
+    uploadsDir: 'uploadsDir' in options ? options.uploadsDir : path.join(options.rootDir || ROOT, 'uploads'),
     pdfExtractor: String(options.pdfExtractor || process.env.PDF_EXTRACTOR || 'auto').trim().toLowerCase(),
     apiKey: options.apiKey ?? process.env.ZCHAT_API_KEY ?? '',
     apiUrl: options.apiUrl || process.env.ZCHAT_API_URL || DEFAULT_API_URL,
@@ -1898,9 +1976,23 @@ export function createAppServer(options = {}) {
     });
   });
 
+  const wsSockets = new Set();
+  const origCloseAll = server.closeAllConnections?.bind(server);
+  if (origCloseAll) {
+    server.closeAllConnections = () => {
+      for (const sock of wsSockets) {
+        try { sock.destroy(); } catch {}
+      }
+      wsSockets.clear();
+      return origCloseAll();
+    };
+  }
+
   server.on('upgrade', (req, socket, head) => {
     const pathname = new URL(req.url || '/', 'http://localhost').pathname;
     if (pathname === '/ws') {
+      wsSockets.add(socket);
+      socket.once('close', () => wsSockets.delete(socket));
       handleAnalyzeWebSocket(req, socket, head, config);
     } else {
       socket.destroy();
@@ -1931,6 +2023,7 @@ export function getNetworkAddresses(interfaces = os.networkInterfaces()) {
 
 async function start() {
   await loadEnvFile();
+  await fs.mkdir(path.join(ROOT, 'uploads'), { recursive: true });
   const host = process.env.HOST || '127.0.0.1';
   const basePort = Number(process.env.PORT || 8080);
   const server = createAppServer();
